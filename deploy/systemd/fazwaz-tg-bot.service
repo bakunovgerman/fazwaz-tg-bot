@@ -1,0 +1,23 @@
+[Unit]
+Description=FazWaz Telegram rental storefront
+Wants=network-online.target fazwaz-api.service
+After=network-online.target fazwaz-api.service
+
+[Service]
+Type=simple
+User=fazwaz
+Group=fazwaz
+WorkingDirectory=/srv/fazwaz
+ExecStart=/srv/fazwaz/bin/fazwaz-tg-bot -config /etc/fazwaz/bot.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

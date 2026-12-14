@@ -1,0 +1,8 @@
+{
+  "client_bot_token": "",
+  "manager_bot_token": "",
+  "manager_ids": [],
+  "backend_url": "http://127.0.0.1:8080",
+  "images_root": "/srv/fazwaz/images",
+  "welcome_message": "🏝️ Добро пожаловать! Помогу найти жильё на Пхукете."
+}

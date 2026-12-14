@@ -1,0 +1,116 @@
+# Telegram-витрина аренды FazWaz
+
+Клиентский бот показывает русский каталог аренды на Пхукете. Отдельный бот отправляет заявки менеджерам из списка в локальном конфиге. Оба бота работают в одном процессе Go и обращаются к существующему API по loopback.
+
+Для запуска нужны Go 1.26 для сборки, работающий `fazwaz-backend` с миграцией 0002, доступ к каталогу фотографий и утилита `dwebp`. Скопируйте `bot.example.json` в `bot.json`, заполните его и запустите приложение:
+
+```sh
+cp bot.example.json bot.json
+chmod 600 bot.json
+go run . -config bot.json
+```
+
+| Поле | Значение |
+| --- | --- |
+| `client_bot_token` | Токен клиентского бота |
+| `manager_bot_token` | Токен отдельного бота менеджеров |
+| `manager_ids` | Числовые Telegram ID менеджеров |
+| `backend_url` | Адрес API на loopback |
+| `images_root` | Каталог фотографий, указанный для API |
+| `welcome_message` | Приветствие в главном меню клиентского бота. Если поле пустое или отсутствует, используется текст по умолчанию. |
+
+Каждый менеджер один раз открывает внутренний бот и отправляет `/start`. Для атрибуции можно использовать ссылку вида `https://t.me/USERNAME_БОТА?start=source1`. Даты вводятся в формате `ДД.ММ.ГГГГ`, дата заезда проверяется по времени Пхукета.
+
+Незавершённый диалог хранится в памяти. После перезапуска бот предлагает открыть `/start`. Отправленные заявки, их исходные данные и аналитика хранятся на backend. Если Telegram не принял уведомление, заявка остаётся в базе. Ошибка отправки записывается в журнал, автоматической очереди повторной доставки в MVP нет.
+
+В поиске можно выбрать показ по одному или по пяти объявлениям. Страница каталога содержит до пяти объектов. Минимальный и максимальный бюджет вводятся целым числом в рублях за месяц, без пробелов и знака валюты, например `75000`. В подробной карточке описание до 1024 символов прикрепляется к фото, а более длинное описание отправляется отдельным сообщением. Текст приветствия задаётся в поле `welcome_message` файла `bot.json`; после изменения настроек перезапустите бота.
+
+## Обновление backend на VPS
+
+Команды предполагают, что на сервере уже установлен `fazwaz-api.service` и используются стандартные пути `/srv/fazwaz`. Узнайте архитектуру командой `ssh ADMIN@VPS 'uname -m'`. В примерах замените `ADMIN@VPS` на ваш SSH-адрес и задайте `GOARCH=amd64` для `x86_64` или `GOARCH=arm64` для `aarch64`.
+
+На компьютере с исходниками:
+
+```sh
+cd /Users/germanbakunov/Desktop/Projects/fazwaz-backend
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/fazwaz-api ./cmd/api
+scp bin/fazwaz-api ADMIN@VPS:/tmp/fazwaz-api.new
+ssh ADMIN@VPS
+```
+
+На VPS выясните фактические пути аналитики и бинарника командой `sudo systemctl cat fazwaz-api`. Если unit использует `/etc/fazwaz/api.env`, проверьте заданный там `FAZWAZ_ANALYTICS_DB`. Подставьте фактические пути в блок ниже. Для резервной копии нужна утилита `sqlite3`.
+
+```sh
+analytics_db=/srv/fazwaz/db/analytics.db
+api_bin=/srv/fazwaz/bin/fazwaz-api
+backup_stamp="$(date +%Y%m%d-%H%M%S)"
+
+sudo -u fazwaz test -f "$analytics_db" &&
+sudo -u fazwaz sqlite3 "$analytics_db" ".backup '${analytics_db}.pre-bot-${backup_stamp}'" &&
+sudo cp -p "$api_bin" "${api_bin}.pre-bot-${backup_stamp}" &&
+sudo install -o root -g fazwaz -m 750 /tmp/fazwaz-api.new "${api_bin}.new" &&
+sudo mv "${api_bin}.new" "$api_bin" &&
+sudo systemctl restart fazwaz-api
+```
+
+При старте API применяет встроенную миграцию. Проверьте статус, журнал и ответ:
+
+```sh
+sudo systemctl status fazwaz-api --no-pager
+sudo journalctl -u fazwaz-api -n 50 --no-pager
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS 'http://127.0.0.1:8080/api/v1/listings?page_size=1'
+```
+
+Для отката до запуска бота остановите API. Сохраните текущее состояние SQLite через `.backup`, затем восстановите резервную копию до обновления с помощью `.restore` и верните прежний бинарник. Прежний API ожидает предыдущую версию схемы. Если бот уже принимал заявки, оставьте отдельную копию новой базы, чтобы сохранить эти записи.
+
+```sh
+sudo systemctl stop fazwaz-api
+sudo -u fazwaz sqlite3 "$analytics_db" ".backup '${analytics_db}.before-rollback-${backup_stamp}'" &&
+sudo -u fazwaz sqlite3 "$analytics_db" ".restore '${analytics_db}.pre-bot-${backup_stamp}'" &&
+sudo install -o root -g fazwaz -m 750 "${api_bin}.pre-bot-${backup_stamp}" "$api_bin" &&
+sudo systemctl start fazwaz-api
+```
+
+## Развёртывание Telegram-бота на VPS
+
+На компьютере с исходниками соберите бинарник для той же архитектуры и скопируйте его вместе с примером настройки и unit:
+
+```sh
+cd /Users/germanbakunov/Desktop/Projects/fazwaz-tg-bot
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/fazwaz-tg-bot .
+scp bin/fazwaz-tg-bot bot.example.json deploy/systemd/fazwaz-tg-bot.service ADMIN@VPS:/tmp/
+ssh ADMIN@VPS
+```
+
+На VPS с Debian или Ubuntu утилита `dwebp` входит в пакет `webp`. Пользователь и каталоги `fazwaz` берутся из существующей установки backend.
+
+```sh
+sudo apt-get update
+sudo apt-get install -y webp
+sudo install -d -o root -g fazwaz -m 750 /etc/fazwaz
+sudo install -o root -g fazwaz -m 750 /tmp/fazwaz-tg-bot /srv/fazwaz/bin/fazwaz-tg-bot
+sudo install -o root -g root -m 644 /tmp/fazwaz-tg-bot.service /etc/systemd/system/fazwaz-tg-bot.service
+sudo test -e /etc/fazwaz/bot.json ||
+  sudo install -o root -g fazwaz -m 640 /tmp/bot.example.json /etc/fazwaz/bot.json
+sudoedit /etc/fazwaz/bot.json
+```
+
+Заполните два токена и `manager_ids`. Если каталог API хранит фотографии по другому пути, укажите его в `images_root`. Токены можно получить через BotFather. Для каждого токена используйте один запущенный экземпляр long polling. Если для токена раньше был задан webhook, удалите его перед запуском.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now fazwaz-tg-bot
+sudo systemctl status fazwaz-tg-bot --no-pager
+sudo journalctl -u fazwaz-tg-bot -n 50 --no-pager
+```
+
+Для ручной проверки откройте внутренний бот из аккаунта менеджера и нажмите `/start`. Затем из клиентского бота выполните поиск, откройте объявление и отправьте заявку. Сверьте номер заявки в клиентском подтверждении и уведомлении менеджера. При проблемах с фото проверьте доступ пользователя `fazwaz` к пути из `photos[].path` и наличие `dwebp`.
+
+После редактирования настроек перезапустите бота:
+
+```sh
+sudo systemctl restart fazwaz-tg-bot
+```
