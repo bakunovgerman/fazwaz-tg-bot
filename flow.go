@@ -15,13 +15,14 @@ import (
 )
 
 type bot struct {
-	client   telegram
-	manager  telegram
-	api      apiClient
-	managers []int64
-	images   string
-	decoder  string
-	welcome  string
+	client       telegram
+	manager      telegram
+	api          apiClient
+	managers     []int64
+	images       string
+	decoder      string
+	welcome      string
+	errorPreview bool
 }
 
 type session struct {
@@ -48,6 +49,12 @@ var sourcePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var removeKeyboard = map[string]bool{"remove_keyboard": true}
 
 const listingsPerPage = 5
+
+const serverErrorText = "⚠️ <b>Произошла ошибка</b>\n\nМы уже работаем над её устранением. Попробуйте ещё раз немного позже."
+
+func (b bot) serverError(ctx context.Context, id int64, s *session, rows ...[]button) {
+	b.screenHTML(ctx, id, s, serverErrorText, append(rows, menuRow())...)
+}
 
 func (b bot) send(ctx context.Context, t telegram, id int64, text string, markup any) bool {
 	if _, err := t.send(ctx, id, text, markup); err != nil {
@@ -122,7 +129,7 @@ func (b bot) menu(ctx context.Context, id int64, s *session) {
 func (b bot) register(ctx context.Context, id int64, s *session, u user) {
 	if err := b.api.start(ctx, u, s.source); err != nil {
 		logFor(ctx).Warn("client.register_failed", "error", err)
-		b.screen(ctx, id, s, "Не удалось открыть меню. Попробуйте ещё раз.", []button{{"Повторить", "start"}})
+		b.serverError(ctx, id, s, []button{{"🔄 Повторить", "start"}})
 		return
 	}
 	b.menu(ctx, id, s)
@@ -130,6 +137,10 @@ func (b bot) register(ctx context.Context, id int64, s *session, u user) {
 
 func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 	if m := u.Message; m != nil {
+		if b.errorPreview && strings.TrimSpace(m.Text) == "/test_error" {
+			b.serverError(ctx, id, s)
+			return
+		}
 		if source, start := startCommand(m.Text); start {
 			if s.stage == "phone" {
 				b.send(ctx, b.client, id, "Открываю главное меню.", removeKeyboard)
@@ -255,7 +266,7 @@ func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage strin
 	if err := b.api.call(ctx, "/api/v1/filters?"+q.Encode(), nil, &options); err != nil {
 		stopProgress()
 		logFor(ctx).Warn("filters.load_failed", "error", err)
-		b.screen(ctx, id, s, "Не удалось загрузить фильтры.", []button{{"Повторить", "retry_filter"}}, menuRow())
+		b.serverError(ctx, id, s, []button{{"🔄 Повторить", "retry_filter"}})
 		return
 	}
 	stopProgress()
@@ -396,7 +407,7 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 			if newSearch {
 				action = "retry_search"
 			}
-			b.screen(ctx, id, s, "Не удалось загрузить объявления.", []button{{"🔄 Повторить", action}}, menuRow())
+			b.serverError(ctx, id, s, []button{{"🔄 Повторить", action}})
 			return
 		}
 		pages = (page.Total + listingsPerPage - 1) / listingsPerPage

@@ -146,10 +146,10 @@ func (b bot) saveRequest(ctx context.Context, id int64, s *session, u user) {
 		logFor(ctx).Warn("rental_request.save_failed", "error", err)
 		var status backendError
 		if errors.As(err, &status) && status.status == 404 {
-			b.screen(ctx, id, s, "Запись не найдена. Откройте /start и попробуйте ещё раз.", menuRow())
+			b.serverError(ctx, id, s)
 		} else {
-			b.screen(ctx, id, s, "Не удалось подтвердить сохранение заявки.",
-				[]button{{"Повторить отправку", "send_request"}, {"Назад", "back_request"}}, menuRow())
+			b.serverError(ctx, id, s,
+				[]button{{"🔄 Повторить отправку", "send_request"}, {"Назад", "back_request"}})
 		}
 		return
 	}

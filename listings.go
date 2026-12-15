@@ -26,8 +26,8 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 		stopProgress()
 		logFor(ctx).Warn("listing.load_failed", "unit_id", s.unit, "error", err)
 		rows := detailPageRows(s)
-		rows = append(rows, []button{{"🔄 Повторить", "detail"}}, menuRow())
-		b.screen(ctx, id, s, "Не удалось загрузить объявление.", rows...)
+		rows = append(rows, []button{{"🔄 Повторить", "detail"}})
+		b.serverError(ctx, id, s, rows...)
 		return
 	}
 	if s.stage != "detail" {

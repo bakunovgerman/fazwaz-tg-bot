@@ -92,7 +92,8 @@ func run(ctx context.Context, cfg config) error {
 		manager:  telegram{token: cfg.ManagerToken, http: tgClient, role: "manager"},
 		api:      apiClient{cfg.BackendURL, &http.Client{Timeout: 12 * time.Second}},
 		managers: cfg.Managers, images: images, decoder: decoder,
-		welcome: cfg.Welcome,
+		welcome:      cfg.Welcome,
+		errorPreview: os.Getenv("BOT_ERROR_PREVIEW") == "1",
 	}
 	slog.Info("bot.starting", "workers", 16)
 	if err := app.client.call(ctx, "setMyCommands", map[string]any{"commands": []map[string]string{
