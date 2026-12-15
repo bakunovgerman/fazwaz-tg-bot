@@ -1,0 +1,134 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestAuditPhuketMidnight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		today := "2000-01-01"
+		tomorrow := "2000-01-02"
+		sim := &botSimulation{}
+		b := sim.bot()
+		u := user{ID: 1, Username: "synthetic"}
+		state := func() *session { return &session{stage: "check_in", request: rentalRequest{Key: "fixture"}} }
+		input := func(s *session, text string) {
+			b.requestInput(context.Background(), 1, s, &message{From: u, Text: text})
+		}
+		time.Sleep(17*time.Hour - time.Nanosecond)
+		s := state()
+		input(s, "01.01.2000")
+		if s.stage != "check_out" || s.request.CheckIn != today {
+			t.Fatalf("today before midnight %+v", s)
+		}
+		time.Sleep(time.Nanosecond)
+		s = state()
+		input(s, today)
+		if s.stage != "check_in" {
+			t.Fatalf("yesterday after midnight %+v", s)
+		}
+		input(s, tomorrow)
+		if s.stage != "check_out" {
+			t.Fatalf("today after midnight %+v", s)
+		}
+		input(s, tomorrow)
+		if s.stage != "check_out" {
+			t.Fatalf("same-day checkout %+v", s)
+		}
+		input(s, "2000-01-01")
+		if s.stage != "check_out" {
+			t.Fatalf("earlier checkout %+v", s)
+		}
+		input(s, "03.01.2000")
+		if s.stage != "request_sent" {
+			t.Fatalf("valid checkout %+v", s)
+		}
+		for _, s := range []string{"31.02.2032", "29.02.2031", "2032-13-01"} {
+			if _, err := rentalDate(s); err == nil {
+				t.Fatal(s)
+			}
+		}
+		for _, s := range []string{"29.02.2032", "2032-02-29", "9999-12-31", "2032-12-31", "2033-01-01"} {
+			if _, err := rentalDate(s); err != nil {
+				t.Fatal(s, err)
+			}
+		}
+	})
+}
+
+func TestAuditEmptyReceiptTreatedAsSuccess(t *testing.T) {
+	sim := &botSimulation{}
+	b := sim.bot()
+	b.api.http = &http.Client{Transport: diagnosticTransport(func(*http.Request) (*http.Response, error) {
+		return conversationResponse(200, `{}`), nil
+	})}
+	s := &session{request: rentalRequest{Key: "fixture"}}
+	b.saveRequest(context.Background(), 1, s, user{ID: 1, Username: "synthetic"})
+	if s.stage != "request_sent" {
+		t.Fatalf("current behavior changed: %s", s.stage)
+	}
+	if len(sim.calls) != 2 || sim.calls[0].Text == "" {
+		t.Fatalf("expected false manager and client success: %+v", sim.calls)
+	}
+}
+
+func TestAuditPollingAcknowledgesUnfinishedUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	registration := make(chan struct{})
+	offset := make(chan int64, 1)
+	tg := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		if filepath.Base(r.URL.Path) != "getUpdates" {
+			return conversationResponse(200, `{"ok":true,"result":{"message_id":1}}`), nil
+		}
+		if r.URL.Path == "/bot456:local/getUpdates" {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		var poll struct {
+			Offset int64 `json:"offset"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&poll); err != nil {
+			return nil, err
+		}
+		if poll.Offset == 0 {
+			return conversationResponse(200, `{"ok":true,"result":[{"update_id":99,"message":{"chat":{"id":7,"type":"private"},"from":{"id":7},"text":"/start"}}]}`), nil
+		}
+		offset <- poll.Offset
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	backend := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		close(registration)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	cfg := config{ClientToken: "123:local", ManagerToken: "456:local", BackendURL: "http://fake", ImagesRoot: t.TempDir()}
+	done := make(chan error, 1)
+	go func() { done <- runWithClients(ctx, cfg, tg, backend) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-registration:
+	case <-ctx.Done():
+		t.Fatal("registration did not begin")
+	}
+	select {
+	case acknowledged := <-offset:
+		if acknowledged != 100 {
+			t.Fatalf("offset=%d", acknowledged)
+		}
+	case <-ctx.Done():
+		t.Fatal("expected offset advancement before registration finished")
+	}
+}

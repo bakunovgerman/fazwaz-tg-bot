@@ -1,0 +1,2 @@
+2026/12/15 21:34:20 INFO API listening addr=127.0.0.1:63443
+16 simultaneous HTTP calls, 16 identical receipts, 1 persisted row, backup integrity OK

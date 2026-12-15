@@ -1,0 +1,17 @@
+CREATE TABLE runs(id INTEGER PRIMARY KEY,notes TEXT);
+INSERT INTO runs VALUES(1,'synthetic (lang=ru)');
+CREATE TABLE districts(id INTEGER PRIMARY KEY,name TEXT);
+CREATE TABLE subdistricts(id INTEGER PRIMARY KEY,name TEXT);
+INSERT INTO districts VALUES(1,'Район 1'),(2,'Район 2');
+INSERT INTO subdistricts VALUES(1,'Подрайон 1'),(2,'Подрайон 2'),(3,'Подрайон 3'),(4,'Подрайон 4');
+CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT);
+CREATE TABLE listings(unit_id INTEGER PRIMARY KEY,title TEXT,description TEXT,property_type TEXT,monthly_price INTEGER,currency TEXT,district_id INTEGER,subdistrict_id INTEGER,bedrooms INTEGER,bathrooms REAL,floor_area REAL,land_area REAL,floor_number INTEGER,total_floors INTEGER,furnishing TEXT,construction_year INTEGER,project_id INTEGER,min_lease_months INTEGER,pet_policy TEXT,availability_status TEXT,availability_date TEXT,deposit_amount INTEGER,deposit_currency TEXT,address TEXT,latitude REAL,longitude REAL,cover_photo_id INTEGER);
+CREATE TABLE photos(id INTEGER PRIMARY KEY,unit_id INTEGER,idx INTEGER,rel_path TEXT);
+CREATE TABLE listing_amenities(listing_id INTEGER,amenity_id INTEGER,position INTEGER);
+CREATE TABLE amenities(id INTEGER PRIMARY KEY,name TEXT);
+CREATE TABLE listing_views(listing_id INTEGER,view_id INTEGER,position INTEGER);
+CREATE TABLE views(id INTEGER PRIMARY KEY,name TEXT);
+CREATE TABLE listing_nearby(listing_id INTEGER,name TEXT,distance_m REAL,travel_minutes REAL,travel_mode TEXT,latitude REAL,longitude REAL,position INTEGER);
+CREATE INDEX listings_price ON listings(monthly_price,unit_id);
+CREATE INDEX listings_area ON listings(district_id,subdistrict_id);
+CREATE INDEX photos_unit ON photos(unit_id,idx);

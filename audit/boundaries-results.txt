@@ -1,0 +1,2 @@
+PASS
+ok  	fazwaz-tg-bot	1.420s

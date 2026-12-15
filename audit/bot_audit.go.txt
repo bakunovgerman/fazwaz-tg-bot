@@ -1,0 +1,385 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type auditMetric struct {
+	Name   string
+	Status int
+	Ms     float64
+}
+type auditLog struct {
+	mu    sync.Mutex
+	done  map[int64]chan string
+	queue []float64
+}
+
+func (l *auditLog) Write(p []byte) (int, error) {
+	var m map[string]any
+	if json.Unmarshal(p, &m) != nil {
+		return len(p), nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch m["msg"] {
+	case "update.processing":
+		l.queue = append(l.queue, m["queue_ms"].(float64))
+	case "update.processed":
+		id, ok := m["update_id"].(float64)
+		stage, hasStage := m["stage_after"].(string)
+		if ready := l.done[int64(id)]; ok && hasStage && ready != nil {
+			ready <- stage
+			delete(l.done, int64(id))
+		}
+	}
+	return len(p), nil
+}
+func auditQuant(v []float64) []float64 {
+	if len(v) == 0 {
+		return nil
+	}
+	sort.Float64s(v)
+	var total float64
+	for _, x := range v {
+		total += x
+	}
+	return []float64{total / float64(len(v)), v[int(math.Ceil(.50*float64(len(v))))-1], v[int(math.Ceil(.95*float64(len(v))))-1], v[int(math.Ceil(.99*float64(len(v))))-1]}
+}
+func TestAuditLoad(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("AUDIT_N"))
+	if n < 1 {
+		t.Skip("AUDIT_N unset")
+	}
+	base, _ := strconv.ParseInt(os.Getenv("AUDIT_BASE"), 10, 64)
+	mode := os.Getenv("AUDIT_MODE")
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	feed := make(chan update, 256)
+	var next, ids atomic.Int64
+	var mu sync.Mutex
+	buttons := map[int64]map[string]string{}
+	var metrics []auditMetric
+	var actionTimes, flowTimes []float64
+	var failures []string
+	var peakG, peakHeap atomic.Uint64
+	var polls atomic.Int64
+	var lost atomic.Bool
+	var sentManager atomic.Int64
+	var expired atomic.Int64
+	auditLogs := &auditLog{done: map[int64]chan string{}}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(auditLogs, nil)))
+	defer slog.SetDefault(old)
+	record := func(name string, status int, start time.Time) {
+		mu.Lock()
+		defer mu.Unlock()
+		metrics = append(metrics, auditMetric{name, status, float64(time.Since(start).Microseconds()) / 1000})
+	}
+	delay := func(ctx context.Context, d time.Duration) error {
+		if !wait(ctx, d) {
+			return ctx.Err()
+		}
+		return nil
+	}
+	tg := &http.Client{Timeout: 3 * time.Second, Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		method := filepath.Base(r.URL.Path)
+		manager := strings.Contains(r.URL.Path, "bot456:")
+		start := time.Now()
+		if method == "getUpdates" {
+			if manager {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			polls.Add(1)
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case u := <-feed:
+				batch := []update{u}
+				for len(batch) < 100 {
+					select {
+					case more := <-feed:
+						batch = append(batch, more)
+					default:
+						goto ready
+					}
+				}
+			ready:
+				payload, _ := json.Marshal(map[string]any{"ok": true, "result": batch})
+				return conversationResponse(200, string(payload)), nil
+			}
+		}
+		if err := delay(r.Context(), 12*time.Millisecond); err != nil {
+			record("tg:"+method, 0, start)
+			return nil, err
+		}
+		var data struct {
+			ChatID int64  `json:"chat_id"`
+			Text   string `json:"text"`
+			Markup struct {
+				Rows [][]button `json:"inline_keyboard"`
+			} `json:"reply_markup"`
+		}
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+			_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				switch part.FormName() {
+				case "chat_id":
+					v, _ := io.ReadAll(part)
+					data.ChatID, _ = strconv.ParseInt(string(v), 10, 64)
+				case "reply_markup":
+					_ = json.NewDecoder(part).Decode(&data.Markup)
+				}
+			}
+		} else if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+			return nil, err
+		}
+		if method == "answerCallbackQuery" && data.Text != "" {
+			expired.Add(1)
+		}
+		if manager && method == "sendMessage" {
+			sentManager.Add(1)
+			if mode == "429" {
+				record("tg:"+method, 429, start)
+				return conversationResponse(429, `{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`), nil
+			}
+		}
+		if len(data.Markup.Rows) > 0 {
+			mu.Lock()
+			if buttons[data.ChatID] == nil {
+				buttons[data.ChatID] = map[string]string{}
+			}
+			for _, row := range data.Markup.Rows {
+				for _, b := range row {
+					buttons[data.ChatID][b.Text] = b.Data
+				}
+			}
+			mu.Unlock()
+		}
+		record("tg:"+method, 200, start)
+		return conversationResponse(200, fmt.Sprintf(`{"ok":true,"result":{"message_id":%d}}`, ids.Add(1))), nil
+	})}
+	real := &http.Transport{MaxIdleConns: 128, MaxIdleConnsPerHost: 128}
+	defer real.CloseIdleConnections()
+	entered := make(chan struct{}, 1)
+	backend := &http.Client{Timeout: 12 * time.Second, Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		begin := time.Now()
+		if mode == "queue" && r.URL.Path == "/api/v1/clients/start" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			if err := delay(r.Context(), time.Second); err != nil {
+				return nil, err
+			}
+		}
+		resp, err := real.RoundTrip(r)
+		code := 0
+		if err == nil {
+			code = resp.StatusCode
+		}
+		if mode == "lost" && r.URL.Path == "/api/v1/requests" && code == 200 && lost.CompareAndSwap(false, true) {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			record("backend:"+r.URL.Path, 0, begin)
+			return nil, errors.New("simulated lost reply after commit")
+		}
+		record("backend:"+r.URL.Path, code, begin)
+		return resp, err
+	})}
+	done := make(chan error, 1)
+	cfg := config{ClientToken: "123:test", ManagerToken: "456:test", Managers: []int64{42},
+		BackendURL: os.Getenv("AUDIT_URL"), ImagesRoot: os.Getenv("AUDIT_IMAGES")}
+	go func() { done <- runWithClients(ctx, cfg, tg, backend) }()
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for ctx.Err() == nil {
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			peakHeap.Store(max(peakHeap.Load(), m.HeapAlloc))
+			peakG.Store(max(peakG.Load(), uint64(runtime.NumGoroutine())))
+			wait(ctx, 30*time.Millisecond)
+		}
+	}()
+	submit := func(uid int64, value string, click bool) chan string {
+		u := user{ID: uid, Username: "synthetic", FirstName: "Synthetic"}
+		m := message{From: u, Text: value}
+		m.Chat.ID, m.Chat.Type = uid, "private"
+		upd := update{Message: &m}
+		if click {
+			upd = update{Callback: &callback{ID: "local", From: u, Data: value, Message: &m}}
+		}
+		upd.ID = next.Add(1)
+		ready := make(chan string, 1)
+		auditLogs.mu.Lock()
+		auditLogs.done[upd.ID] = ready
+		auditLogs.mu.Unlock()
+		select {
+		case feed <- upd:
+		case <-ctx.Done():
+		}
+		return ready
+	}
+	stage := func(ch chan string) string {
+		select {
+		case v := <-ch:
+			return v
+		case <-ctx.Done():
+			return "timeout"
+		}
+	}
+	start := time.Now()
+	if mode == "queue" {
+		uid := base + 1
+		origin := submit(uid, "/start", false)
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		for i := 0; i < 36; i++ {
+			submit(uid, "/menu", false)
+		}
+		other := time.Now()
+		state := stage(submit(uid+1, "/start", false))
+		fmt.Printf("AUDIT queue unrelated_start_ms=%.0f state=%s origin=%s\n", float64(time.Since(other).Milliseconds()), state, stage(origin))
+	} else {
+		var users sync.WaitGroup
+		for i := 1; i <= n; i++ {
+			users.Go(func() {
+				uid := base + int64(i)
+				origin := time.Now()
+				step := func(action, want string, click bool) bool {
+					if click {
+						mu.Lock()
+						data := buttons[uid][action]
+						mu.Unlock()
+						if data == "" {
+							mu.Lock()
+							failures = append(failures, fmt.Sprintf("uid=%d missing button %s", uid, action))
+							mu.Unlock()
+							return false
+						}
+						action = data
+					}
+					wait(ctx, time.Duration(400+(i*31+int(next.Load())*19)%300)*time.Millisecond)
+					ts := time.Now()
+					got := stage(submit(uid, action, click))
+					mu.Lock()
+					defer mu.Unlock()
+					actionTimes = append(actionTimes, float64(time.Since(ts).Microseconds())/1000)
+					if got != want {
+						failures = append(failures, fmt.Sprintf("uid=%d value=%s stage=%s want=%s", uid, action, got, want))
+					}
+					return got == want
+				}
+				actions := []struct {
+					v, w string
+					c    bool
+				}{
+					{"/start synthetic_campaign", "menu", false}, {"🔎 Поиск по фильтрам", "type", true},
+					{"Вилла", "district", true}, {"Район 1", "subdistrict", true}, {"Подрайон 1", "price_min", true},
+					{"40000", "price_max", false}, {"80000", "bedrooms", false}, {"Пропустить", "sort", true},
+					{"Сначала дешевле", "results", true}, {"Следующая страница ➡️", "results", true},
+					{"📋 Подробнее", "detail", true}, {"📝 Создать заявку", "request", true},
+					{"Желаемый срок аренды", "term", true}, {"3 месяца", "request_sent", false},
+				}
+				if mode == "empty" {
+					actions[5].v = "900000"
+					actions[6].v = "950000"
+					actions = actions[:9]
+				}
+				if mode == "lost" {
+					actions[13].w = "confirm_request"
+					actions = append(actions, struct {
+						v, w string
+						c    bool
+					}{"🔄 Повторить отправку", "request_sent", true})
+				}
+				for _, a := range actions {
+					if !step(a.v, a.w, a.c) {
+						return
+					}
+				}
+				mu.Lock()
+				flowTimes = append(flowTimes, float64(time.Since(origin).Microseconds())/1000)
+				mu.Unlock()
+			})
+		}
+		users.Wait()
+	}
+	duration := time.Since(start).Seconds()
+	stop := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown stalled")
+	}
+	<-sampled
+	routes := map[string]int{}
+	codes := map[string]int{}
+	var backendMS, tgMS []float64
+	for _, m := range metrics {
+		routes[m.Name]++
+		codes[fmt.Sprintf("%s=%d", strings.SplitN(m.Name, ":", 2)[0], m.Status)]++
+		if strings.HasPrefix(m.Name, "backend:") {
+			backendMS = append(backendMS, m.Ms)
+		} else {
+			tgMS = append(tgMS, m.Ms)
+		}
+	}
+	stats := map[string]any{"mode": mode, "n": n, "wall_s": duration, "actions": len(actionTimes), "action_ms": auditQuant(actionTimes),
+		"scenario_ms": auditQuant(flowTimes), "backend_ms": auditQuant(backendMS), "tg_ms": auditQuant(tgMS), "queue_ms": auditQuant(auditLogs.queue),
+		"queue_max_ms": auditMax(auditLogs.queue), "peak_goroutines": peakG.Load(), "peak_heap_bytes": peakHeap.Load(), "shutdown_ms": time.Since(stop).Milliseconds(),
+		"statuses": codes, "routes": routes, "polls": polls.Load(), "manager_attempts": sentManager.Load(), "stale_callbacks": expired.Load(), "failures": failures}
+	var result bytes.Buffer
+	json.NewEncoder(&result).Encode(stats)
+	fmt.Printf("AUDIT %s", result.String())
+	if len(failures) > 0 {
+		t.Fail()
+	}
+	if mode == "lost" && (!lost.Load() || sentManager.Load() != 1) {
+		t.Fatal("lost reply path not exercised")
+	}
+	if mode == "429" && sentManager.Load() != 1 {
+		t.Fatal("manager rejection not exercised")
+	}
+}
+func auditMax(v []float64) float64 {
+	var result float64
+	for _, x := range v {
+		result = max(result, x)
+	}
+	return result
+}

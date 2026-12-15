@@ -71,6 +71,10 @@ func readConfig(path string) (config, error) {
 }
 
 func run(ctx context.Context, cfg config) error {
+	return runWithClients(ctx, cfg, &http.Client{Timeout: 55 * time.Second}, &http.Client{Timeout: 12 * time.Second})
+}
+
+func runWithClients(ctx context.Context, cfg config, tgClient, backendClient *http.Client) error {
 	images, err := filepath.EvalSymlinks(cfg.ImagesRoot)
 	if err != nil {
 		return err
@@ -86,11 +90,10 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return errors.New("установите dwebp для преобразования фотографий WebP")
 	}
-	tgClient := &http.Client{Timeout: 55 * time.Second}
 	app := bot{
 		client:   telegram{token: cfg.ClientToken, http: tgClient, role: "client"},
 		manager:  telegram{token: cfg.ManagerToken, http: tgClient, role: "manager"},
-		api:      apiClient{cfg.BackendURL, &http.Client{Timeout: 12 * time.Second}},
+		api:      apiClient{cfg.BackendURL, backendClient},
 		managers: cfg.Managers, images: images, decoder: decoder,
 		welcome:      cfg.Welcome,
 		errorPreview: os.Getenv("BOT_ERROR_PREVIEW") == "1",
