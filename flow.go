@@ -275,6 +275,10 @@ func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage strin
 		prompt = "Сколько спален нужно?"
 		rows = optionRows(options.Bedrooms, number)
 	}
+	if len(rows) == 1 {
+		b.chooseFilter(ctx, id, s, strings.TrimPrefix(rows[0][0].Data, "set:"))
+		return
+	}
 	skip := "Пропустить"
 	if stage == "subdistrict" {
 		skip = "Весь район"
