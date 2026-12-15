@@ -137,19 +137,30 @@ func messageChunks(text string, limit int) []string {
 func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce string) {
 	caption := listingCaption(item)
 	markup := map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}}
-	if len(item.Photos) == 1 {
-		path := item.Photos[0].Path
-		data, err := b.jpeg(ctx, path)
+	const maxListingPhotos = 5
+	photos := make([][]byte, 0, min(maxListingPhotos, len(item.Photos)))
+	for _, photo := range item.Photos {
+		data, err := b.jpeg(ctx, photo.Path)
 		if err != nil {
 			logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
-		} else if err := b.client.sendPhotos(ctx, id, [][]byte{data}, caption, markup); err == nil {
+			continue
+		}
+		photos = append(photos, data)
+		if len(photos) == maxListingPhotos {
+			break
+		}
+	}
+	if len(photos) == 1 {
+		if err := b.client.sendPhotos(ctx, id, photos, caption, markup); err == nil {
 			return
 		} else {
 			logFor(ctx).Warn("photo.send_failed", "error", err)
 		}
-	} else if len(item.Photos) > 1 {
-		// An album cannot have an inline keyboard. Send its description with the button below it.
-		b.photos(ctx, id, item.Photos)
+	} else if len(photos) > 1 {
+		// Telegram albums do not support inline keyboards.
+		if err := b.client.sendPhotos(ctx, id, photos, "", nil); err != nil {
+			logFor(ctx).Warn("photo.album_failed", "error", err)
+		}
 	}
 	b.send(ctx, b.client, id, caption, markup)
 }

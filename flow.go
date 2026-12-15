@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -230,6 +231,12 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 
 func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage string) {
 	s.stage = stage
+	stopProgress := func() {}
+	if stage == "type" {
+		stopProgress = b.progress(ctx, id, s, func(dots int) string {
+			return "🔎 <b>Загружаем параметры поиска" + strings.Repeat(".", dots) + "</b>"
+		})
+	}
 	q := s.filters.query()
 	if stage == "type" {
 		q.Del("property_type")
@@ -246,10 +253,12 @@ func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage strin
 	}
 	var options filterOptions
 	if err := b.api.call(ctx, "/api/v1/filters?"+q.Encode(), nil, &options); err != nil {
+		stopProgress()
 		logFor(ctx).Warn("filters.load_failed", "error", err)
 		b.screen(ctx, id, s, "Не удалось загрузить фильтры.", []button{{"Повторить", "retry_filter"}}, menuRow())
 		return
 	}
+	stopProgress()
 	var rows [][]button
 	var prompt string
 	switch stage {
@@ -392,13 +401,13 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		}
 		s.page = pages
 	}
-	stopProgress()
 	s.stage, s.total, s.unit = "results", pages, 0
 	if newSearch {
 		b.event(ctx, id, "search", map[string]any{"filters": s.filters})
 	}
 	controls := []button{{"⚙️ Фильтры", "search"}, {"↕️ Сортировка", "sort"}}
 	if len(page.Items) == 0 {
+		stopProgress()
 		b.screen(ctx, id, s, "😕 По этим фильтрам ничего не найдено.", controls, menuRow())
 		return
 	}
@@ -407,12 +416,19 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		rows = append(rows, nav)
 	}
 	rows = append(rows, controls, menuRow())
-	b.clearPrompt(ctx, id, s)
 	detailNonce := key()[:12] + ":"
 	s.nonce = detailNonce
+	cards := b
+	cards.client.silent = true
+	var sends sync.WaitGroup
 	for _, item := range page.Items {
-		b.sendListing(ctx, id, item, detailNonce)
+		sends.Go(func() {
+			cards.sendListing(ctx, id, item, detailNonce)
+		})
 	}
+	sends.Wait()
+	stopProgress()
+	b.clearPrompt(ctx, id, s)
 	offset := (s.page - 1) * listingsPerPage
 	b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(page.Items), page.Total, s.page, s.total), rows)
 }
@@ -434,8 +450,12 @@ func searchProgressText(dots int) string {
 }
 
 func (b bot) searchProgress(ctx context.Context, id int64, s *session) func() {
+	return b.progress(ctx, id, s, searchProgressText)
+}
+
+func (b bot) progress(ctx context.Context, id int64, s *session, text func(int) string) func() {
 	s.nonce = ""
-	b.screenHTML(ctx, id, s, searchProgressText(3))
+	b.screenHTML(ctx, id, s, text(1))
 	messageID := s.promptID
 	if s.nonce == "" || messageID == 0 {
 		return func() {}
@@ -452,13 +472,13 @@ func (b bot) searchProgress(ctx context.Context, id int64, s *session) func() {
 			case <-progressCtx.Done():
 				return
 			case <-ticker.C:
-				_, err := b.client.edit(progressCtx, id, messageID, searchProgressText(dots), nil, "HTML")
+				_, err := b.client.edit(progressCtx, id, messageID, text(dots), nil, "HTML")
 				if err != nil {
 					return
 				}
-				dots--
-				if dots == 0 {
-					dots = 3
+				dots++
+				if dots > 3 {
+					dots = 1
 				}
 			}
 		}

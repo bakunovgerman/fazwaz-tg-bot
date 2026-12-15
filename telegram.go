@@ -68,9 +68,10 @@ type button struct {
 }
 
 type telegram struct {
-	token string
-	http  *http.Client
-	role  string
+	token  string
+	http   *http.Client
+	role   string
+	silent bool
 }
 
 type telegramError struct {
@@ -179,6 +180,9 @@ func (t telegram) request(ctx context.Context, method, contentType string, data 
 
 func (t telegram) send(ctx context.Context, id int64, text string, markup any, parseMode ...string) (message, error) {
 	args := map[string]any{"chat_id": id, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}}
+	if t.silent {
+		args["disable_notification"] = true
+	}
 	if len(parseMode) > 0 {
 		args["parse_mode"] = parseMode[0]
 	}
@@ -187,6 +191,11 @@ func (t telegram) send(ctx context.Context, id int64, text string, markup any, p
 	}
 	var sent message
 	err := t.call(ctx, "sendMessage", args, &sent)
+	var apiErr telegramError
+	if t.silent && errors.As(err, &apiErr) && apiErr.code == 429 && apiErr.retryAfter > 0 &&
+		wait(ctx, time.Duration(apiErr.retryAfter)*time.Second) {
+		err = t.call(ctx, "sendMessage", args, &sent)
+	}
 	return sent, err
 }
 
@@ -217,6 +226,11 @@ func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, cap
 	w := multipart.NewWriter(&body)
 	if err := w.WriteField("chat_id", strconv.FormatInt(id, 10)); err != nil {
 		return err
+	}
+	if t.silent {
+		if err := w.WriteField("disable_notification", "true"); err != nil {
+			return err
+		}
 	}
 	var media []map[string]string
 	method := "sendPhoto"
