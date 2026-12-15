@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 )
 
 type apiClient struct {
@@ -113,25 +116,44 @@ func (e backendError) Error() string { return fmt.Sprintf("backend HTTP %d", e.s
 
 func (a apiClient) call(ctx context.Context, path string, body, out any) error {
 	method := http.MethodGet
-	var payload []byte
 	if body != nil {
 		method = http.MethodPost
+	}
+	route, _, _ := strings.Cut(path, "?")
+	logger := logFor(ctx).With("component", "backend", "method", method, "route", route)
+	logger.Debug("backend.request.started")
+	start := time.Now()
+	err := a.doCall(ctx, path, body, out, method)
+	logger = logger.With("duration_ms", elapsedMS(start))
+	if err != nil {
+		logger.Warn("backend.request.failed", "error", err)
+	} else if method == http.MethodPost {
+		logger.Info("backend.request.ok")
+	} else {
+		logger.Debug("backend.request.ok")
+	}
+	return err
+}
+
+func (a apiClient) doCall(ctx context.Context, path string, body, out any, method string) error {
+	var payload []byte
+	if body != nil {
 		var err error
 		payload, err = json.Marshal(body)
 		if err != nil {
-			return err
+			return errors.New("backend: encode request")
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.base+path, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return errors.New("backend: create request")
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := a.http.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("backend: %s", networkFailure(err))
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -140,7 +162,10 @@ func (a apiClient) call(ctx context.Context, path string, body, out any) error {
 	if out == nil {
 		return nil
 	}
-	return json.NewDecoder(res.Body).Decode(out)
+	if err := json.NewDecoder(res.Body).Decode(out); err != nil {
+		return errors.New("backend: invalid JSON response")
+	}
+	return nil
 }
 
 func (a apiClient) start(ctx context.Context, u user, source string) error {

@@ -114,3 +114,28 @@ sudo journalctl -u fazwaz-tg-bot -n 50 --no-pager
 ```sh
 sudo systemctl restart fazwaz-tg-bot
 ```
+
+## Диагностика по журналу
+
+Бот пишет JSON в stderr, который собирает systemd. По умолчанию уровень `INFO`.
+
+```sh
+sudo journalctl -u fazwaz-tg-bot -f -o cat
+sudo journalctl -u fazwaz-tg-bot --since "30 minutes ago" -o cat
+sudo journalctl -u fazwaz-tg-bot --since "30 minutes ago" -o cat --grep '"level":"WARN"'
+```
+
+Для поиска цепочки найдите `update.received`, затем отфильтруйте журнал по его `bot` и `update_id`. Например, если установлен `jq` и ID равен 123:
+
+```sh
+sudo journalctl -u fazwaz-tg-bot --since "30 minutes ago" -o cat |
+  jq -R 'fromjson? | select(.bot == "client" and .update_id == 123)'
+```
+
+- `telegram.poll.failed` показывает сбой получения обновлений. Код 409 обычно указывает на другой polling или активный webhook.
+- `backend.request.failed` содержит маршрут, метод, длительность и ошибку API.
+- `telegram.request.failed` содержит метод Telegram, целевого бота и код с диагностической причиной, если она распознана.
+- `telegram.request.ok` для `sendMessage` или `editMessageText` подтверждает успешный ответ Telegram API.
+- `update.processed` показывает итоговый этап и время обработки. Само событие не гарантирует отправку сообщения.
+
+Для подробной диагностики задайте `LOG_LEVEL=DEBUG` в окружении сервиса и перезапустите его. В этом режиме также записываются успешные GET-запросы к backend. Журнал не содержит токенов, текста сообщений и телефонов. `update_id` относится к конкретному боту.

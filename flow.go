@@ -5,11 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"log/slog"
+	"html"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type bot struct {
@@ -49,7 +50,7 @@ const listingsPerPage = 5
 
 func (b bot) send(ctx context.Context, t telegram, id int64, text string, markup any) bool {
 	if _, err := t.send(ctx, id, text, markup); err != nil {
-		slog.Warn("Отправка сообщения", "chat_id", id, "error", err)
+		logFor(ctx).Warn("message.send_failed", "target_bot", t.role, "error", err)
 		return false
 	}
 	return true
@@ -57,18 +58,25 @@ func (b bot) send(ctx context.Context, t telegram, id int64, text string, markup
 
 func (b bot) screen(ctx context.Context, id int64, s *session, text string, rows ...[]button) {
 	nonce := key()[:12] + ":"
-	b.screenWithNonce(ctx, id, s, nonce, text, rows...)
+	b.screenWithNonce(ctx, id, s, nonce, text, rows)
 }
 
-func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, text string, rows ...[]button) {
+func (b bot) screenHTML(ctx context.Context, id int64, s *session, text string, rows ...[]button) {
+	b.screenWithNonce(ctx, id, s, key()[:12]+":", text, rows, "HTML")
+}
+
+func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, text string, rows [][]button, parseMode ...string) {
 	for _, row := range rows {
 		for i := range row {
 			row[i].Data = nonce + row[i].Data
 		}
 	}
+	if rows == nil {
+		rows = [][]button{}
+	}
 	markup := map[string]any{"inline_keyboard": rows}
 	if s.promptID != 0 {
-		if edited, err := b.client.edit(ctx, id, s.promptID, text, markup); err == nil {
+		if edited, err := b.client.edit(ctx, id, s.promptID, text, markup, parseMode...); err == nil {
 			if edited.ID != 0 {
 				s.promptID = edited.ID
 			}
@@ -76,19 +84,19 @@ func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, t
 			return
 		}
 	}
-	if sent, err := b.client.send(ctx, id, text, markup); err == nil {
+	if sent, err := b.client.send(ctx, id, text, markup, parseMode...); err == nil {
 		b.clearPrompt(ctx, id, s)
 		s.promptID = sent.ID
 		s.nonce = nonce
 	} else {
-		slog.Warn("Отправка сообщения", "chat_id", id, "error", err)
+		logFor(ctx).Warn("screen.send_failed", "error", err)
 	}
 }
 
 func (b bot) clearPrompt(ctx context.Context, id int64, s *session) {
 	if s.promptID != 0 {
 		if err := b.client.delete(ctx, id, s.promptID); err != nil {
-			slog.Debug("Удаление предыдущего экрана", "chat_id", id, "error", err)
+			logFor(ctx).Debug("screen.delete_failed", "error", err)
 		}
 		s.promptID = 0
 	}
@@ -102,12 +110,17 @@ func (b bot) menu(ctx context.Context, id int64, s *session) {
 	if text == "" {
 		text = "🏝️ Аренда жилья на Пхукете"
 	}
-	b.screen(ctx, id, s, text, []button{{"🔎 Найти жильё", "search"}, {"💬 Заявка на подбор недвижимости", "contact"}})
+	text = "<b>" + html.EscapeString(text) + "</b>\n\n" +
+		"🔎 Найдите жильё самостоятельно с помощью фильтров.\n\n" +
+		"💬 Или оставьте заявку, и менеджер подберёт варианты под ваши пожелания."
+	b.screenHTML(ctx, id, s, text,
+		[]button{{"🔎 Поиск по фильтрам", "search"}},
+		[]button{{"💬 Заказать подбор", "contact"}})
 }
 
 func (b bot) register(ctx context.Context, id int64, s *session, u user) {
 	if err := b.api.start(ctx, u, s.source); err != nil {
-		slog.Warn("Регистрация клиента", "error", err)
+		logFor(ctx).Warn("client.register_failed", "error", err)
 		b.screen(ctx, id, s, "Не удалось открыть меню. Попробуйте ещё раз.", []button{{"Повторить", "start"}})
 		return
 	}
@@ -159,7 +172,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 		reply["text"] = "Эта кнопка устарела. Используйте последнее сообщение или /start."
 	}
 	if err := b.client.call(ctx, "answerCallbackQuery", reply, nil); err != nil {
-		slog.Debug("Подтверждение кнопки", "error", err)
+		logFor(ctx).Debug("callback.answer_failed", "error", err)
 	}
 	if !valid {
 		return
@@ -233,7 +246,7 @@ func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage strin
 	}
 	var options filterOptions
 	if err := b.api.call(ctx, "/api/v1/filters?"+q.Encode(), nil, &options); err != nil {
-		slog.Warn("Получение фильтров", "error", err)
+		logFor(ctx).Warn("filters.load_failed", "error", err)
 		b.screen(ctx, id, s, "Не удалось загрузить фильтры.", []button{{"Повторить", "retry_filter"}}, menuRow())
 		return
 	}
@@ -350,14 +363,12 @@ func (b bot) promptSort(ctx context.Context, id int64, s *session) {
 func (b bot) event(ctx context.Context, id int64, eventType string, data map[string]any) {
 	data["telegram_user_id"], data["event_type"] = id, eventType
 	if err := b.api.call(ctx, "/api/v1/events", data, nil); err != nil {
-		slog.Warn("Запись события", "type", eventType, "error", err)
+		logFor(ctx).Warn("event.record_failed", "event_type", eventType, "error", err)
 	}
 }
 
 func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) {
-	if newSearch {
-		b.screen(ctx, id, s, "🔎 Ищу объявления по вашим фильтрам…")
-	}
+	stopProgress := b.searchProgress(ctx, id, s)
 	q := s.filters.query()
 	q.Set("sort", s.filters.Sort)
 	q.Set("page_size", strconv.Itoa(listingsPerPage))
@@ -366,12 +377,13 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	for {
 		q.Set("page", strconv.Itoa(s.page))
 		if err := b.api.call(ctx, "/api/v1/listings?"+q.Encode(), nil, &page); err != nil {
-			slog.Warn("Получение объявлений", "error", err)
+			stopProgress()
+			logFor(ctx).Warn("listings.load_failed", "error", err)
 			action := "results"
 			if newSearch {
 				action = "retry_search"
 			}
-			b.screen(ctx, id, s, "Не удалось загрузить объявления.", []button{{"Повторить", action}}, menuRow())
+			b.screen(ctx, id, s, "Не удалось загрузить объявления.", []button{{"🔄 Повторить", action}}, menuRow())
 			return
 		}
 		pages = (page.Total + listingsPerPage - 1) / listingsPerPage
@@ -380,6 +392,7 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		}
 		s.page = pages
 	}
+	stopProgress()
 	s.stage, s.total, s.unit = "results", pages, 0
 	if newSearch {
 		b.event(ctx, id, "search", map[string]any{"filters": s.filters})
@@ -389,15 +402,8 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		b.screen(ctx, id, s, "😕 По этим фильтрам ничего не найдено.", controls, menuRow())
 		return
 	}
-	var nav []button
-	if s.page > 1 {
-		nav = append(nav, button{"← Предыдущее", "left"})
-	}
-	if s.page < s.total {
-		nav = append(nav, button{"Следующее →", "right"})
-	}
 	var rows [][]button
-	if len(nav) > 0 {
+	if nav := pageButtons(s); len(nav) > 0 {
 		rows = append(rows, nav)
 	}
 	rows = append(rows, controls, menuRow())
@@ -408,7 +414,59 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		b.sendListing(ctx, id, item, detailNonce)
 	}
 	offset := (s.page - 1) * listingsPerPage
-	b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(page.Items), page.Total, s.page, s.total), rows...)
+	b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(page.Items), page.Total, s.page, s.total), rows)
+}
+
+func pageButtons(s *session) []button {
+	var buttons []button
+	if s.page > 1 {
+		buttons = append(buttons, button{"⬅️ Предыдущая страница", "left"})
+	}
+	if s.page < s.total {
+		buttons = append(buttons, button{"Следующая страница ➡️", "right"})
+	}
+	return buttons
+}
+
+func searchProgressText(dots int) string {
+	return "🔎 <b>Ищем объявления" + strings.Repeat(".", dots) +
+		"</b>\n\nПодбираем варианты по вашим параметрам."
+}
+
+func (b bot) searchProgress(ctx context.Context, id int64, s *session) func() {
+	s.nonce = ""
+	b.screenHTML(ctx, id, s, searchProgressText(3))
+	messageID := s.promptID
+	if s.nonce == "" || messageID == 0 {
+		return func() {}
+	}
+	progressCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		dots := 2
+		for {
+			select {
+			case <-progressCtx.Done():
+				return
+			case <-ticker.C:
+				_, err := b.client.edit(progressCtx, id, messageID, searchProgressText(dots), nil, "HTML")
+				if err != nil {
+					return
+				}
+				dots--
+				if dots == 0 {
+					dots = 3
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func listingCaption(item listing) string {

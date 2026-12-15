@@ -70,16 +70,49 @@ type button struct {
 type telegram struct {
 	token string
 	http  *http.Client
+	role  string
 }
 
 type telegramError struct {
-	method     string
-	code       int
-	retryAfter int
+	method      string
+	code        int
+	retryAfter  int
+	description string
 }
 
 func (e telegramError) Error() string {
-	return fmt.Sprintf("Telegram %s: HTTP/API %d", e.method, e.code)
+	return fmt.Sprintf("Telegram %s: HTTP/API %d (%s)", e.method, e.code, e.description)
+}
+
+// Telegram descriptions may contain reflected input. Keep only known diagnostic phrases.
+func telegramDescription(description string) string {
+	lower := strings.ToLower(description)
+	for _, phrase := range []string{
+		"can't parse entities", "message is not modified", "message to edit not found",
+		"message to delete not found", "message can't be deleted", "chat not found",
+		"bot was blocked by the user", "user is deactivated", "bot can't initiate conversation",
+		"wrong file identifier", "wrong type of the web page content", "message is too long",
+		"can't find end tag", "unsupported start tag", "button_url_invalid", "button_data_invalid",
+		"reply markup is too long", "message text is empty", "inline keyboard expected",
+		"wrong remote file identifier", "failed to get http url content", "photo_invalid_dimensions",
+		"too many requests", "terminated by other getupdates request",
+		"can't use getupdates method while webhook is active", "unauthorized",
+		"not enough rights", "query is too old",
+		"bad request", "forbidden", "conflict",
+	} {
+		if strings.Contains(lower, phrase) {
+			return phrase
+		}
+	}
+	return "unrecognized response"
+}
+
+func (t telegram) logger(ctx context.Context) *slog.Logger {
+	logger := logFor(ctx)
+	if ctx.Value(updateLogKey{}) == nil {
+		logger = logger.With("bot", t.role)
+	}
+	return logger.With("component", "telegram", "telegram_bot", t.role)
 }
 
 func (t telegram) call(ctx context.Context, method string, body any, out any) error {
@@ -90,7 +123,22 @@ func (t telegram) call(ctx context.Context, method string, body any, out any) er
 	return t.request(ctx, method, "application/json", data, out)
 }
 
-func (t telegram) request(ctx context.Context, method, contentType string, data []byte, out any) error {
+func (t telegram) request(ctx context.Context, method, contentType string, data []byte, out any) (err error) {
+	start := time.Now()
+	if method != "getUpdates" {
+		t.logger(ctx).Debug("telegram.request.started", "method", method)
+	}
+	defer func() {
+		if method == "getUpdates" || ctx.Err() != nil {
+			return
+		}
+		logger := t.logger(ctx)
+		if err != nil {
+			logger.Warn("telegram.request.failed", "method", method, "duration_ms", elapsedMS(start), "error", err)
+		} else {
+			logger.Info("telegram.request.ok", "method", method, "duration_ms", elapsedMS(start))
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+t.token+"/"+method, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("Telegram %s: не удалось создать запрос", method)
@@ -98,35 +146,42 @@ func (t telegram) request(ctx context.Context, method, contentType string, data 
 	req.Header.Set("Content-Type", contentType)
 	res, err := t.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("Telegram %s: ошибка подключения", method)
+		return fmt.Errorf("Telegram %s: %s", method, networkFailure(err))
 	}
 	defer res.Body.Close()
 	var reply struct {
-		OK         bool            `json:"ok"`
-		Code       int             `json:"error_code"`
-		Result     json.RawMessage `json:"result"`
-		Parameters struct {
+		OK          bool            `json:"ok"`
+		Code        int             `json:"error_code"`
+		Description string          `json:"description"`
+		Result      json.RawMessage `json:"result"`
+		Parameters  struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
-		return telegramError{method: method, code: res.StatusCode}
+		return telegramError{method: method, code: res.StatusCode, description: "invalid JSON response"}
 	}
 	if !reply.OK || res.StatusCode != 200 {
 		code := reply.Code
 		if code == 0 {
 			code = res.StatusCode
 		}
-		return telegramError{method, code, reply.Parameters.RetryAfter}
+		return telegramError{method: method, code: code, retryAfter: reply.Parameters.RetryAfter, description: telegramDescription(reply.Description)}
 	}
 	if out == nil {
 		return nil
 	}
-	return json.Unmarshal(reply.Result, out)
+	if err := json.Unmarshal(reply.Result, out); err != nil {
+		return fmt.Errorf("Telegram %s: invalid result", method)
+	}
+	return nil
 }
 
-func (t telegram) send(ctx context.Context, id int64, text string, markup any) (message, error) {
+func (t telegram) send(ctx context.Context, id int64, text string, markup any, parseMode ...string) (message, error) {
 	args := map[string]any{"chat_id": id, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}}
+	if len(parseMode) > 0 {
+		args["parse_mode"] = parseMode[0]
+	}
 	if markup != nil {
 		args["reply_markup"] = markup
 	}
@@ -135,8 +190,11 @@ func (t telegram) send(ctx context.Context, id int64, text string, markup any) (
 	return sent, err
 }
 
-func (t telegram) edit(ctx context.Context, id int64, messageID int, text string, markup any) (message, error) {
+func (t telegram) edit(ctx context.Context, id int64, messageID int, text string, markup any, parseMode ...string) (message, error) {
 	args := map[string]any{"chat_id": id, "message_id": messageID, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}}
+	if len(parseMode) > 0 {
+		args["parse_mode"] = parseMode[0]
+	}
 	if markup != nil {
 		args["reply_markup"] = markup
 	}
@@ -150,10 +208,8 @@ func (t telegram) delete(ctx context.Context, id int64, messageID int) error {
 }
 
 func (t telegram) sendHTML(ctx context.Context, id int64, text string) error {
-	return t.call(ctx, "sendMessage", map[string]any{
-		"chat_id": id, "text": text, "parse_mode": "HTML",
-		"link_preview_options": map[string]bool{"is_disabled": true},
-	}, nil)
+	_, err := t.send(ctx, id, text, nil, "HTML")
+	return err
 }
 
 func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, caption string, markup any) error {
@@ -218,20 +274,37 @@ func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, cap
 	return err
 }
 
-func (t telegram) poll(ctx context.Context, name string, allowed []string, dispatch func(update)) {
+func (t telegram) poll(ctx context.Context, name string, allowed []string, dispatch func(context.Context, update)) {
 	var offset int64
+	connected := false
+	backoff := 3 * time.Second
+	logger := t.logger(ctx)
 	for ctx.Err() == nil {
 		var updates []update
 		err := t.call(ctx, "getUpdates", map[string]any{"timeout": 25, "offset": offset, "allowed_updates": allowed}, &updates)
 		if err != nil {
-			if ctx.Err() == nil {
-				slog.Warn("Telegram polling", "bot", name, "error", err)
+			delay := backoff
+			var apiErr telegramError
+			if errors.As(err, &apiErr) && apiErr.retryAfter > 0 {
+				delay = max(delay, time.Duration(apiErr.retryAfter)*time.Second)
 			}
-			wait(ctx, 3*time.Second)
+			if ctx.Err() == nil {
+				logger.Warn("telegram.poll.failed", "error", err, "retry_seconds", int64(delay/time.Second))
+			}
+			connected = false
+			wait(ctx, delay)
+			backoff = min(backoff*2, 60*time.Second)
 			continue
 		}
+		backoff = 3 * time.Second
+		if !connected {
+			logger.Info("telegram.poll.connected")
+			connected = true
+		}
 		for _, u := range updates {
-			dispatch(u)
+			updateCtx := withUpdateLog(ctx, name, u)
+			logFor(updateCtx).Info("update.received")
+			dispatch(updateCtx, u)
 			offset = u.ID + 1
 		}
 	}

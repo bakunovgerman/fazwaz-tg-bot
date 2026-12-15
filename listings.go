@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"html"
 	"image"
 	"image/jpeg"
 	"image/png"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,9 +19,10 @@ import (
 func (b bot) details(ctx context.Context, id int64, s *session) {
 	var item listing
 	if err := b.api.call(ctx, detailPath(s.unit), nil, &item); err != nil {
-		slog.Warn("Получение объявления", "unit_id", s.unit, "error", err)
-		b.screen(ctx, id, s, "Не удалось загрузить объявление.",
-			[]button{{"Повторить", "detail"}, {"К результатам", "results"}}, menuRow())
+		logFor(ctx).Warn("listing.load_failed", "unit_id", s.unit, "error", err)
+		rows := detailPageRows(s)
+		rows = append(rows, []button{{"🔄 Повторить", "detail"}}, menuRow())
+		b.screen(ctx, id, s, "Не удалось загрузить объявление.", rows...)
 		return
 	}
 	if s.stage != "detail" {
@@ -74,9 +75,13 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	}
 	details := strings.Join(lines, "\n")
 	description := strings.TrimSpace(item.Description)
-	caption := truncateUTF16(fmt.Sprintf("🏡 %s\n\n💰 %d ₽ в месяц", item.Title, item.Price), 1024)
 	b.clearPrompt(ctx, id, s)
-	b.photosWithCaption(ctx, id, item.Photos, caption)
+	title := html.EscapeString(truncateUTF16(item.Title, 3900))
+	header := fmt.Sprintf("📋 <b>Подробная информация</b>\n\n🏡 %s\n💰 %d ₽ в месяц", title, item.Price)
+	if err := b.client.sendHTML(ctx, id, header); err != nil {
+		logFor(ctx).Warn("listing.header_failed", "error", err)
+	}
+	b.photos(ctx, id, item.Photos)
 	if description != "" {
 		if details != "" {
 			details += "\n\n"
@@ -88,8 +93,17 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 			b.send(ctx, b.client, id, chunk, nil)
 		}
 	}
-	b.screen(ctx, id, s, "Выберите действие с объявлением:",
-		[]button{{"📝 Создать заявку", "contact"}, {"К результатам", "results"}}, menuRow())
+	rows := detailPageRows(s)
+	rows = append(rows, []button{{"📝 Создать заявку", "contact"}}, []button{{"🏠 Главное меню", "menu"}})
+	b.screen(ctx, id, s, "Выберите действие с объявлением:", rows...)
+}
+
+func detailPageRows(s *session) [][]button {
+	var rows [][]button
+	for _, nav := range pageButtons(s) {
+		rows = append(rows, []button{nav})
+	}
+	return rows
 }
 
 func messageChunks(text string, limit int) []string {
@@ -120,10 +134,6 @@ func messageChunks(text string, limit int) []string {
 	return chunks
 }
 
-func (b bot) photos(ctx context.Context, id int64, paths []photo) {
-	b.photosWithCaption(ctx, id, paths, "")
-}
-
 func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce string) {
 	caption := listingCaption(item)
 	markup := map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}}
@@ -131,11 +141,11 @@ func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce stri
 		path := item.Photos[0].Path
 		data, err := b.jpeg(ctx, path)
 		if err != nil {
-			slog.Warn("Чтение фотографии", "file", filepath.Base(path), "error", err)
+			logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
 		} else if err := b.client.sendPhotos(ctx, id, [][]byte{data}, caption, markup); err == nil {
 			return
 		} else {
-			slog.Warn("Отправка фотографии", "chat_id", id, "error", err)
+			logFor(ctx).Warn("photo.send_failed", "error", err)
 		}
 	} else if len(item.Photos) > 1 {
 		// An album cannot have an inline keyboard. Send its description with the button below it.
@@ -144,16 +154,15 @@ func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce stri
 	b.send(ctx, b.client, id, caption, markup)
 }
 
-func (b bot) photosWithCaption(ctx context.Context, id int64, paths []photo, caption string) {
+func (b bot) photos(ctx context.Context, id int64, paths []photo) {
 	const albumSize = 10
 	failed := false
-	captionPending := caption
 	for offset := 0; offset < len(paths) && ctx.Err() == nil; offset += albumSize {
 		var album [][]byte
 		for _, photo := range paths[offset:min(offset+albumSize, len(paths))] {
 			data, err := b.jpeg(ctx, photo.Path)
 			if err != nil {
-				slog.Warn("Чтение фотографии", "file", filepath.Base(photo.Path), "error", err)
+				logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
 				failed = true
 				continue
 			}
@@ -162,14 +171,10 @@ func (b bot) photosWithCaption(ctx context.Context, id int64, paths []photo, cap
 		if len(album) == 0 {
 			continue
 		}
-		if err := b.client.sendPhotos(ctx, id, album, captionPending, nil); err != nil {
-			slog.Warn("Отправка фотографий", "chat_id", id, "error", err)
+		if err := b.client.sendPhotos(ctx, id, album, "", nil); err != nil {
+			logFor(ctx).Warn("photo.album_failed", "error", err)
 			failed = true
 		}
-		captionPending = ""
-	}
-	if len(paths) == 0 && caption != "" {
-		b.send(ctx, b.client, id, caption, nil)
 	}
 	if failed {
 		b.send(ctx, b.client, id, "Часть фотографий сейчас недоступна.", nil)

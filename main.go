@@ -88,12 +88,13 @@ func run(ctx context.Context, cfg config) error {
 	}
 	tgClient := &http.Client{Timeout: 55 * time.Second}
 	app := bot{
-		client:   telegram{cfg.ClientToken, tgClient},
-		manager:  telegram{cfg.ManagerToken, tgClient},
+		client:   telegram{token: cfg.ClientToken, http: tgClient, role: "client"},
+		manager:  telegram{token: cfg.ManagerToken, http: tgClient, role: "manager"},
 		api:      apiClient{cfg.BackendURL, &http.Client{Timeout: 12 * time.Second}},
 		managers: cfg.Managers, images: images, decoder: decoder,
 		welcome: cfg.Welcome,
 	}
+	slog.Info("bot.starting", "workers", 16)
 	if err := app.client.call(ctx, "setMyCommands", map[string]any{"commands": []map[string]string{
 		{"command": "start", "description": "Открыть главное меню"},
 		{"command": "menu", "description": "Вернуться в главное меню"},
@@ -101,9 +102,14 @@ func run(ctx context.Context, cfg config) error {
 		slog.Warn("Настройка меню команд", "error", err)
 	}
 	var workers sync.WaitGroup
-	var queues [16]chan update
+	type queuedUpdate struct {
+		ctx      context.Context
+		update   update
+		queuedAt time.Time
+	}
+	var queues [16]chan queuedUpdate
 	for i := range queues {
-		queue := make(chan update, 32)
+		queue := make(chan queuedUpdate, 32)
 		queues[i] = queue
 		workers.Go(func() {
 			sessions := map[int64]*session{}
@@ -111,18 +117,25 @@ func run(ctx context.Context, cfg config) error {
 				select {
 				case <-ctx.Done():
 					return
-				case u := <-queue:
+				case item := <-queue:
+					u := item.update
 					id := u.privateUser()
 					if sessions[id] == nil {
 						sessions[id] = &session{}
 					}
-					app.handle(ctx, id, sessions[id], u)
+					stage := sessions[id].stage
+					start := time.Now()
+					logFor(item.ctx).Info("update.processing", "stage", stage, "queue_ms", elapsedMS(item.queuedAt))
+					app.handle(item.ctx, id, sessions[id], u)
+					logFor(item.ctx).Info("update.processed", "stage_before", stage, "stage_after", sessions[id].stage, "duration_ms", elapsedMS(start))
 				}
 			}
 		})
 	}
 	workers.Go(func() {
-		app.manager.poll(ctx, "manager", []string{"message"}, func(u update) {
+		app.manager.poll(ctx, "manager", []string{"message"}, func(updateCtx context.Context, u update) {
+			start := time.Now()
+			defer func() { logFor(updateCtx).Info("update.processed", "duration_ms", elapsedMS(start)) }()
 			id := u.privateUser()
 			if id == 0 || u.Message == nil {
 				return
@@ -132,21 +145,22 @@ func run(ctx context.Context, cfg config) error {
 			}
 			for _, manager := range app.managers {
 				if id == manager {
-					app.send(ctx, app.manager, id, "Вы будете получать заявки на аренду с витрины FazWaz.", nil)
+					app.send(updateCtx, app.manager, id, "Вы будете получать заявки на аренду с витрины FazWaz.", nil)
 					return
 				}
 			}
-			app.send(ctx, app.manager, id, "Доступ ограничен.", nil)
+			app.send(updateCtx, app.manager, id, "Доступ ограничен.", nil)
 		})
 	})
-	app.client.poll(ctx, "client", []string{"message", "callback_query"}, func(u update) {
+	app.client.poll(ctx, "client", []string{"message", "callback_query"}, func(updateCtx context.Context, u update) {
 		id := u.privateUser()
 		if id <= 0 {
+			logFor(updateCtx).Info("update.skipped", "reason", "not_private_user")
 			return
 		}
 		select {
 		case <-ctx.Done():
-		case queues[id%int64(len(queues))] <- u:
+		case queues[id%int64(len(queues))] <- queuedUpdate{updateCtx, u, time.Now()}:
 		}
 	})
 	workers.Wait()
@@ -154,6 +168,7 @@ func run(ctx context.Context, cfg config) error {
 }
 
 func main() {
+	configureLogging()
 	path := flag.String("config", "bot.json", "путь к локальному файлу настроек")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

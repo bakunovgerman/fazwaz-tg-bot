@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -139,7 +138,7 @@ func (b bot) saveRequest(ctx context.Context, id int64, s *session, u user) {
 	s.request.Username, s.request.FirstName, s.request.LastName = u.Username, u.FirstName, u.LastName
 	var receipt requestReceipt
 	if err := b.api.call(ctx, "/api/v1/requests", s.request, &receipt); err != nil {
-		slog.Warn("Сохранение заявки", "error", err)
+		logFor(ctx).Warn("rental_request.save_failed", "error", err)
 		var status backendError
 		if errors.As(err, &status) && status.status == 404 {
 			b.screen(ctx, id, s, "Запись не найдена. Откройте /start и попробуйте ещё раз.", menuRow())
@@ -156,7 +155,7 @@ func (b bot) saveRequest(ctx context.Context, id int64, s *session, u user) {
 		if err := b.manager.sendHTML(ctx, managerID, text); err == nil {
 			delivered = true
 		} else {
-			slog.Warn("Отправка заявки менеджеру", "chat_id", managerID, "error", err)
+			logFor(ctx).Warn("rental_request.notify_failed", "error", err)
 		}
 	}
 	note := fmt.Sprintf("Заявка №%d передана менеджерам.", receipt.ID)
