@@ -12,13 +12,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 )
 
 func (b bot) details(ctx context.Context, id int64, s *session) {
+	stopProgress := b.progress(ctx, id, s, func(dots int) string {
+		return "📋 <b>Загружаем объявление" + strings.Repeat(".", dots) + "</b>\n\nПодготавливаем все фотографии и описание."
+	})
 	var item listing
 	if err := b.api.call(ctx, detailPath(s.unit), nil, &item); err != nil {
+		stopProgress()
 		logFor(ctx).Warn("listing.load_failed", "unit_id", s.unit, "error", err)
 		rows := detailPageRows(s)
 		rows = append(rows, []button{{"🔄 Повторить", "detail"}}, menuRow())
@@ -75,13 +80,18 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	}
 	details := strings.Join(lines, "\n")
 	description := strings.TrimSpace(item.Description)
+	photos, photosFailed := b.preparePhotos(ctx, item.Photos)
+	stopProgress()
+	if ctx.Err() != nil {
+		return
+	}
 	b.clearPrompt(ctx, id, s)
 	title := html.EscapeString(truncateUTF16(item.Title, 3900))
 	header := fmt.Sprintf("📋 <b>Подробная информация</b>\n\n🏡 %s\n💰 %d ₽ в месяц", title, item.Price)
 	if err := b.client.sendHTML(ctx, id, header); err != nil {
 		logFor(ctx).Warn("listing.header_failed", "error", err)
 	}
-	b.photos(ctx, id, item.Photos)
+	b.photos(ctx, id, photos, photosFailed)
 	if description != "" {
 		if details != "" {
 			details += "\n\n"
@@ -165,23 +175,41 @@ func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce stri
 	b.send(ctx, b.client, id, caption, markup)
 }
 
-func (b bot) photos(ctx context.Context, id int64, paths []photo) {
-	const albumSize = 10
-	failed := false
-	for offset := 0; offset < len(paths) && ctx.Err() == nil; offset += albumSize {
-		var album [][]byte
-		for _, photo := range paths[offset:min(offset+albumSize, len(paths))] {
-			data, err := b.jpeg(ctx, photo.Path)
-			if err != nil {
-				logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
-				failed = true
-				continue
+// Prepare the entire gallery before sending anything, preserving the backend order.
+// Limit concurrent decoders so large galleries do not launch a process per photo.
+func (b bot) preparePhotos(ctx context.Context, paths []photo) ([][]byte, bool) {
+	photos := make([][]byte, len(paths))
+	var workers sync.WaitGroup
+	const concurrency = 4
+	for worker := 0; worker < min(concurrency, len(paths)); worker++ {
+		workers.Go(func() {
+			for i := worker; i < len(paths) && ctx.Err() == nil; i += concurrency {
+				data, err := b.jpeg(ctx, paths[i].Path)
+				if err != nil {
+					logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
+					continue
+				}
+				photos[i] = data
 			}
-			album = append(album, data)
-		}
-		if len(album) == 0 {
+		})
+	}
+	workers.Wait()
+	ready := photos[:0]
+	failed := false
+	for _, data := range photos {
+		if data == nil {
+			failed = true
 			continue
 		}
+		ready = append(ready, data)
+	}
+	return ready, failed
+}
+
+func (b bot) photos(ctx context.Context, id int64, photos [][]byte, failed bool) {
+	const albumSize = 10
+	for offset := 0; offset < len(photos) && ctx.Err() == nil; offset += albumSize {
+		album := photos[offset:min(offset+albumSize, len(photos))]
 		if err := b.client.sendPhotos(ctx, id, album, "", nil); err != nil {
 			logFor(ctx).Warn("photo.album_failed", "error", err)
 			failed = true
