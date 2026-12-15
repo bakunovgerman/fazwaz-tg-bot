@@ -77,7 +77,11 @@ func (b bot) requestInput(ctx context.Context, id int64, s *session, m *message)
 	case "check_in", "check_out":
 		date, err := rentalDate(text)
 		if err != nil {
-			b.send(ctx, b.client, id, "Введите существующую дату в формате ДД.ММ.ГГГГ.", nil)
+			label := "заезда"
+			if s.stage == "check_out" {
+				label = "выезда"
+			}
+			b.send(ctx, b.client, id, "Введите существующую дату "+label+" в формате ДД.ММ.ГГГГ.", nil)
 			return
 		}
 		iso := date.Format(time.DateOnly)
@@ -89,12 +93,13 @@ func (b bot) requestInput(ctx context.Context, id int64, s *session, m *message)
 			}
 			s.request.CheckIn = iso
 			s.stage = "check_out"
-			b.screen(ctx, id, s, "Введите дату выезда в формате ДД.ММ.ГГГГ.",
+			b.clearPrompt(ctx, id, s)
+			b.screen(ctx, id, s, "Введите дату выезда в формате ДД.ММ.ГГГГ. Дата выезда должна быть позже даты заезда.",
 				[]button{{"Назад", "back_request"}}, menuRow())
 			return
 		}
 		if iso <= s.request.CheckIn {
-			b.send(ctx, b.client, id, "Дата выезда должна быть позже даты заезда.", nil)
+			b.send(ctx, b.client, id, "Дата выезда должна быть позже даты заезда. Введите дату выезда в формате ДД.ММ.ГГГГ.", nil)
 			return
 		}
 		s.request.CheckOut = iso
@@ -158,20 +163,23 @@ func (b bot) saveRequest(ctx context.Context, id int64, s *session, u user) {
 			logFor(ctx).Warn("rental_request.notify_failed", "error", err)
 		}
 	}
-	note := fmt.Sprintf("Заявка №%d передана менеджерам.", receipt.ID)
+	note := "✅ <b>Заявка отправлена!</b>\n\nСпасибо за обращение в ThaiNest. Менеджер скоро свяжется с вами и поможет с подбором жилья."
 	if !delivered {
-		note = fmt.Sprintf("Заявка №%d сохранена. Сейчас не удалось уведомить менеджеров.", receipt.ID)
+		note = "✅ <b>Заявка сохранена.</b>\n\nСейчас не удалось уведомить менеджеров."
 	}
 	noContact := s.request.Phone == "" && s.request.Username == ""
 	if noContact {
-		note += " Контакт для ответа не указан."
+		note = "✅ <b>Заявка сохранена.</b>\n\nКонтакт для ответа не указан."
+		if !delivered {
+			note += " Сейчас не удалось уведомить менеджеров."
+		}
 	}
 	var rows [][]button
 	if s.returnTo == "results" || s.returnTo == "detail" {
 		rows = append(rows, []button{{"К результатам", "results"}})
 	}
 	*s = session{stage: "request_sent", filters: s.filters, page: s.page, total: s.total}
-	b.screen(ctx, id, s, note, append(rows, menuRow())...)
+	b.screenHTML(ctx, id, s, note, append(rows, menuRow())...)
 }
 
 func managerMessage(req rentalRequest, receipt requestReceipt) string {

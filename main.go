@@ -145,7 +145,7 @@ func run(ctx context.Context, cfg config) error {
 			}
 			for _, manager := range app.managers {
 				if id == manager {
-					app.send(updateCtx, app.manager, id, "Вы будете получать заявки на аренду с витрины FazWaz.", nil)
+					app.send(updateCtx, app.manager, id, "Вы будете получать заявки на аренду с витрины ThaiNest.", nil)
 					return
 				}
 			}
