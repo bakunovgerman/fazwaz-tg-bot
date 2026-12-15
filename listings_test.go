@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,8 +14,87 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestResultsPrepareAllListingsBeforeSending(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe := filepath.Join(root, "slow.jpg")
+	if err := syscall.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var imageData bytes.Buffer
+	if err := jpeg.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		f, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		close(opened)
+		<-release
+		_, _ = f.Write(imageData.Bytes())
+	}()
+	respond := func(body string) *http.Response {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	sent := make(chan struct{}, 10)
+	client := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/sendPhoto") {
+			sent <- struct{}{}
+		} else if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			var body struct{ Text string }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.HasPrefix(body.Text, "🏡 ") {
+				sent <- struct{}{}
+			}
+		}
+		return respond(`{"ok":true,"result":{"message_id":10}}`), nil
+	})}
+	backend := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		page := listingPage{Total: 2, Items: []listing{{ID: 1, Title: "Slow", Photos: []photo{{Path: pipe}}}, {ID: 2, Title: "Fast"}}}
+		data, _ := json.Marshal(page)
+		return respond(string(data)), nil
+	})}
+	b := bot{images: root, client: telegram{http: client}, api: apiClient{base: "http://backend", http: backend}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.results(ctx, 1, &session{page: 1}, false)
+	}()
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		t.Fatal("photo preparation did not start")
+	}
+	select {
+	case <-sent:
+		t.Error("listing sent while another photo was still being prepared")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Unblock the decoder and wait for both listings to be delivered.
+	release <- struct{}{}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("results did not finish")
+	}
+	if len(sent) != 2 {
+		t.Fatalf("sent %d listings, want 2", len(sent))
+	}
+}
 
 func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
 	for _, count := range []int{0, 1, 23} {

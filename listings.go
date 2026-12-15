@@ -144,35 +144,53 @@ func messageChunks(text string, limit int) []string {
 	return chunks
 }
 
-func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce string) {
-	caption := listingCaption(item)
-	markup := map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}}
+type preparedListing struct {
+	caption string
+	markup  any
+	photos  [][]byte
+}
+
+func (b bot) prepareListing(ctx context.Context, item listing, nonce string) preparedListing {
+	card := preparedListing{
+		caption: listingCaption(item),
+		markup:  map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}},
+	}
 	const maxListingPhotos = 5
-	photos := make([][]byte, 0, min(maxListingPhotos, len(item.Photos)))
+	card.photos = make([][]byte, 0, min(maxListingPhotos, len(item.Photos)))
 	for _, photo := range item.Photos {
+		if ctx.Err() != nil {
+			break
+		}
 		data, err := b.jpeg(ctx, photo.Path)
 		if err != nil {
 			logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
 			continue
 		}
-		photos = append(photos, data)
-		if len(photos) == maxListingPhotos {
+		card.photos = append(card.photos, data)
+		if len(card.photos) == maxListingPhotos {
 			break
 		}
 	}
-	if len(photos) == 1 {
-		if err := b.client.sendPhotos(ctx, id, photos, caption, markup); err == nil {
+	return card
+}
+
+func (b bot) sendListing(ctx context.Context, id int64, card preparedListing) {
+	if ctx.Err() != nil {
+		return
+	}
+	if len(card.photos) == 1 {
+		if err := b.client.sendPhotos(ctx, id, card.photos, card.caption, card.markup); err == nil {
 			return
 		} else {
 			logFor(ctx).Warn("photo.send_failed", "error", err)
 		}
-	} else if len(photos) > 1 {
+	} else if len(card.photos) > 1 {
 		// Telegram albums do not support inline keyboards.
-		if err := b.client.sendPhotos(ctx, id, photos, "", nil); err != nil {
+		if err := b.client.sendPhotos(ctx, id, card.photos, "", nil); err != nil {
 			logFor(ctx).Warn("photo.album_failed", "error", err)
 		}
 	}
-	b.send(ctx, b.client, id, caption, markup)
+	b.send(ctx, b.client, id, card.caption, card.markup)
 }
 
 // Prepare the entire gallery before sending anything, preserving the backend order.

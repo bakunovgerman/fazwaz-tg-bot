@@ -422,12 +422,24 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	rows = append(rows, controls, menuRow())
 	detailNonce := key()[:12] + ":"
 	s.nonce = detailNonce
+	prepared := make([]preparedListing, len(page.Items))
+	var preparation sync.WaitGroup
+	for i, item := range page.Items {
+		preparation.Go(func() {
+			prepared[i] = b.prepareListing(ctx, item, detailNonce)
+		})
+	}
+	preparation.Wait()
+	if ctx.Err() != nil {
+		stopProgress()
+		return
+	}
 	cards := b
 	cards.client.silent = true
 	var sends sync.WaitGroup
-	for _, item := range page.Items {
+	for _, card := range prepared {
 		sends.Go(func() {
-			cards.sendListing(ctx, id, item, detailNonce)
+			cards.sendListing(ctx, id, card)
 		})
 	}
 	sends.Wait()
