@@ -28,9 +28,7 @@ type session struct {
 	promptID     int
 	filters      searchFilters
 	page         int
-	position     int
 	total        int
-	batchSize    int
 	unit         int64
 	request      rentalRequest
 	returnTo     string
@@ -46,6 +44,8 @@ func key() string {
 
 var sourcePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var removeKeyboard = map[string]bool{"remove_keyboard": true}
+
+const listingsPerPage = 5
 
 func (b bot) send(ctx context.Context, t telegram, id int64, text string, markup any) bool {
 	if _, err := t.send(ctx, id, text, markup); err != nil {
@@ -77,6 +77,7 @@ func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, t
 		}
 	}
 	if sent, err := b.client.send(ctx, id, text, markup); err == nil {
+		b.clearPrompt(ctx, id, s)
 		s.promptID = sent.ID
 		s.nonce = nonce
 	} else {
@@ -84,18 +85,25 @@ func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, t
 	}
 }
 
+func (b bot) clearPrompt(ctx context.Context, id int64, s *session) {
+	if s.promptID != 0 {
+		if err := b.client.delete(ctx, id, s.promptID); err != nil {
+			slog.Debug("Удаление предыдущего экрана", "chat_id", id, "error", err)
+		}
+		s.promptID = 0
+	}
+}
+
 func menuRow() []button { return []button{{"Главное меню", "menu"}} }
 
 func (b bot) menu(ctx context.Context, id int64, s *session) {
-	*s = session{stage: "menu"}
+	*s = session{stage: "menu", promptID: s.promptID}
 	text := strings.TrimSpace(b.welcome)
 	if text == "" {
 		text = "🏝️ Аренда жилья на Пхукете"
 	}
-	b.screen(ctx, id, s, text, []button{{"🔎 Найти жильё", "search"}, {"💬 Заявка на подбор недвижимости", "contact"}}, menuRowForReset())
+	b.screen(ctx, id, s, text, []button{{"🔎 Найти жильё", "search"}, {"💬 Заявка на подбор недвижимости", "contact"}})
 }
-
-func menuRowForReset() []button { return []button{{"Сбросить поиск", "menu"}} }
 
 func (b bot) register(ctx context.Context, id int64, s *session, u user) {
 	if err := b.api.start(ctx, u, s.source); err != nil {
@@ -112,7 +120,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 			if s.stage == "phone" {
 				b.send(ctx, b.client, id, "Открываю главное меню.", removeKeyboard)
 			}
-			*s = session{pendingStart: true}
+			*s = session{pendingStart: true, promptID: s.promptID}
 			if sourcePattern.MatchString(source) {
 				s.source = source
 			}
@@ -168,18 +176,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 		b.menu(ctx, id, s)
 	case "search":
 		s.filters = searchFilters{Sort: "price_asc"}
-		s.page, s.position, s.unit, s.batchSize = 1, 0, 0, 0
-		s.stage = "batch_prompt"
-		b.screen(ctx, id, s, "Сколько объявлений показывать за раз?",
-			[]button{{"1 объявление", "choose_batch1"}, {"5 объявлений", "choose_batch5"}}, menuRow())
-	case "choose_batch1", "choose_batch5":
-		if s.stage != "batch_prompt" {
-			return
-		}
-		s.batchSize = 1
-		if action == "choose_batch5" {
-			s.batchSize = 5
-		}
+		s.page, s.unit = 1, 0
 		b.promptFilter(ctx, id, s, "type")
 	case "sort":
 		b.promptSort(ctx, id, s)
@@ -187,36 +184,12 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 		b.results(ctx, id, s, true)
 	case "retry_filter":
 		b.promptFilter(ctx, id, s, s.stage)
-	case "left", "right", "results", "item_left", "item_right", "batch1", "batch5":
-		if action == "batch1" {
-			s.batchSize, s.page, s.position = 1, 1, 0
-		}
-		if action == "batch5" {
-			s.batchSize, s.page, s.position = 5, 1, 0
-		}
-		if action == "item_left" {
-			if s.position > 0 {
-				s.position--
-			} else if s.page > 1 {
-				s.page--
-				s.position = 4
-			}
-		}
-		if action == "item_right" {
-			if s.position < 4 {
-				s.position++
-			} else if s.page < s.total {
-				s.page++
-				s.position = 0
-			}
-		}
+	case "left", "right", "results":
 		if action == "left" && s.page > 1 {
 			s.page--
-			s.position = 0
 		}
 		if action == "right" && s.page < s.total {
 			s.page++
-			s.position = 0
 		}
 		b.results(ctx, id, s, false)
 	case "detail":
@@ -317,10 +290,10 @@ func (b bot) chooseFilter(ctx context.Context, id int64, s *session, value strin
 			b.promptFilter(ctx, id, s, "subdistrict")
 			return
 		}
-		b.promptBudget(ctx, id, s, "price_min")
+		b.promptBudget(ctx, id, s, "price_min", "")
 	case "subdistrict":
 		s.filters.SubdistrictID = optionalID(value)
-		b.promptBudget(ctx, id, s, "price_min")
+		b.promptBudget(ctx, id, s, "price_min", "")
 	case "price_min", "price_max":
 		s.filters.PriceMin, s.filters.PriceMax = nil, nil
 		b.promptFilter(ctx, id, s, "bedrooms")
@@ -336,11 +309,14 @@ func (b bot) chooseFilter(ctx context.Context, id int64, s *session, value strin
 	}
 }
 
-func (b bot) promptBudget(ctx context.Context, id int64, s *session, stage string) {
+func (b bot) promptBudget(ctx context.Context, id int64, s *session, stage, validation string) {
 	s.stage = stage
 	prompt := "💰 Минимальный бюджет (рублей в месяц). Введите целое число без пробелов и знака ₽, например: 75000."
 	if stage == "price_max" {
 		prompt = "💰 Максимальный бюджет (рублей в месяц). Введите целое число без пробелов и знака ₽, например: 120000."
+	}
+	if validation != "" {
+		prompt = validation + "\n\n" + prompt
 	}
 	b.screen(ctx, id, s, prompt, []button{{"Пропустить бюджет", "set:"}}, menuRow())
 }
@@ -349,16 +325,16 @@ func (b bot) budget(ctx context.Context, id int64, s *session, input string) {
 	input = strings.Join(strings.Fields(input), "")
 	value, err := strconv.ParseInt(input, 10, 64)
 	if err != nil || value < 0 {
-		b.send(ctx, b.client, id, "Введите целое неотрицательное число в рублях без пробелов и знака ₽, например 75000.", nil)
+		b.promptBudget(ctx, id, s, s.stage, "Бюджет должен быть целым неотрицательным числом.")
 		return
 	}
 	if s.stage == "price_min" {
 		s.filters.PriceMin = &value
-		b.promptBudget(ctx, id, s, "price_max")
+		b.promptBudget(ctx, id, s, "price_max", "")
 		return
 	}
 	if value < *s.filters.PriceMin {
-		b.send(ctx, b.client, id, "Максимальный бюджет должен быть не ниже минимального.", nil)
+		b.promptBudget(ctx, id, s, s.stage, "Максимальный бюджет должен быть не ниже минимального.")
 		return
 	}
 	s.filters.PriceMax = &value
@@ -384,8 +360,9 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	}
 	q := s.filters.query()
 	q.Set("sort", s.filters.Sort)
-	q.Set("page_size", "5")
+	q.Set("page_size", strconv.Itoa(listingsPerPage))
 	var page listingPage
+	var pages int
 	for {
 		q.Set("page", strconv.Itoa(s.page))
 		if err := b.api.call(ctx, "/api/v1/listings?"+q.Encode(), nil, &page); err != nil {
@@ -397,13 +374,13 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 			b.screen(ctx, id, s, "Не удалось загрузить объявления.", []button{{"Повторить", action}}, menuRow())
 			return
 		}
-		pages := (page.Total + 4) / 5
+		pages = (page.Total + listingsPerPage - 1) / listingsPerPage
 		if len(page.Items) > 0 || page.Total == 0 || s.page <= 1 || pages >= s.page {
 			break
 		}
 		s.page = pages
 	}
-	s.stage, s.total, s.unit = "results", (page.Total+4)/5, 0
+	s.stage, s.total, s.unit = "results", pages, 0
 	if newSearch {
 		b.event(ctx, id, "search", map[string]any{"filters": s.filters})
 	}
@@ -413,66 +390,25 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 		return
 	}
 	var nav []button
-	if s.batchSize != 1 && s.page > 1 {
+	if s.page > 1 {
 		nav = append(nav, button{"← Предыдущее", "left"})
 	}
-	if s.batchSize != 1 && s.page < s.total {
+	if s.page < s.total {
 		nav = append(nav, button{"Следующее →", "right"})
 	}
-	rows := [][]button{{{"1 объявление", "batch1"}, {"5 объявлений", "batch5"}}}
-	detailNonce := key()[:12] + ":"
-	if s.batchSize == 1 {
-		item := page.Items[min(s.position, len(page.Items)-1)]
-		rows = append(rows, []button{{"📋 Подробнее", "detail:" + number(item.ID)}})
-	}
-	if s.batchSize == 1 {
-		var itemNav []button
-		if s.position > 0 || s.page > 1 {
-			itemNav = append(itemNav, button{"← Предыдущее", "item_left"})
-		}
-		if s.position < len(page.Items)-1 || s.page < s.total {
-			itemNav = append(itemNav, button{"Следующее →", "item_right"})
-		}
-		if len(itemNav) > 0 {
-			rows = append(rows, itemNav)
-		}
-	}
+	var rows [][]button
 	if len(nav) > 0 {
 		rows = append(rows, nav)
 	}
 	rows = append(rows, controls, menuRow())
-	start, end := 0, len(page.Items)
-	if s.batchSize == 1 {
-		start = min(s.position, len(page.Items)-1)
-		end = start + 1
+	b.clearPrompt(ctx, id, s)
+	detailNonce := key()[:12] + ":"
+	s.nonce = detailNonce
+	for _, item := range page.Items {
+		b.sendListing(ctx, id, item, detailNonce)
 	}
-	for i := start; i < end; i++ {
-		item := page.Items[i]
-		s.unit = item.ID
-		caption := listingCaption(item)
-		b.photosWithCaption(ctx, id, item.Photos, caption)
-		if s.batchSize != 1 {
-			numberInResults := (s.page-1)*5 + i + 1
-			markup := map[string]any{"inline_keyboard": [][]button{{{Text: "📋 Подробнее", Data: detailNonce + "detail:" + number(item.ID)}}}}
-			if _, err := b.client.send(ctx, id, fmt.Sprintf("Объявление %d", numberInResults), markup); err != nil {
-				slog.Warn("Отправка кнопки подробностей", "chat_id", id, "error", err)
-			}
-		}
-	}
-	// Put controls after the listing media in chat. Telegram cannot move an edited
-	// message, so remove the previous controls and send a fresh message below it.
-	if s.promptID != 0 {
-		if err := b.client.delete(ctx, id, s.promptID); err != nil {
-			slog.Debug("Удаление прежней навигации", "error", err)
-		}
-		s.promptID = 0
-	}
-	if s.batchSize == 1 {
-		s.unit = page.Items[start].ID
-		b.screen(ctx, id, s, fmt.Sprintf("📍 Объявление %d из %d · страница %d из %d", (s.page-1)*5+start+1, page.Total, s.page, s.total), rows...)
-	} else {
-		b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", (s.page-1)*5+1, (s.page-1)*5+len(page.Items), page.Total, s.page, s.total), rows...)
-	}
+	offset := (s.page - 1) * listingsPerPage
+	b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(page.Items), page.Total, s.page, s.total), rows...)
 }
 
 func listingCaption(item listing) string {

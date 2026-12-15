@@ -156,7 +156,7 @@ func (t telegram) sendHTML(ctx context.Context, id int64, text string) error {
 	}, nil)
 }
 
-func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, caption string) error {
+func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, caption string, markup any) error {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	if err := w.WriteField("chat_id", strconv.FormatInt(id, 10)); err != nil {
@@ -166,6 +166,15 @@ func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, cap
 	method := "sendPhoto"
 	if len(photos) == 1 && caption != "" {
 		if err := w.WriteField("caption", caption); err != nil {
+			return err
+		}
+	}
+	if len(photos) == 1 && markup != nil {
+		encoded, err := json.Marshal(markup)
+		if err != nil {
+			return err
+		}
+		if err := w.WriteField("reply_markup", string(encoded)); err != nil {
 			return err
 		}
 	}

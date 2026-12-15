@@ -75,12 +75,7 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	details := strings.Join(lines, "\n")
 	description := strings.TrimSpace(item.Description)
 	caption := truncateUTF16(fmt.Sprintf("🏡 %s\n\n💰 %d ₽ в месяц", item.Title, item.Price), 1024)
-	if s.promptID != 0 {
-		if err := b.client.delete(ctx, id, s.promptID); err != nil {
-			slog.Debug("Удаление прежней навигации перед деталями", "error", err)
-		}
-		s.promptID = 0
-	}
+	b.clearPrompt(ctx, id, s)
 	b.photosWithCaption(ctx, id, item.Photos, caption)
 	if description != "" {
 		if details != "" {
@@ -129,6 +124,26 @@ func (b bot) photos(ctx context.Context, id int64, paths []photo) {
 	b.photosWithCaption(ctx, id, paths, "")
 }
 
+func (b bot) sendListing(ctx context.Context, id int64, item listing, nonce string) {
+	caption := listingCaption(item)
+	markup := map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}}
+	if len(item.Photos) == 1 {
+		path := item.Photos[0].Path
+		data, err := b.jpeg(ctx, path)
+		if err != nil {
+			slog.Warn("Чтение фотографии", "file", filepath.Base(path), "error", err)
+		} else if err := b.client.sendPhotos(ctx, id, [][]byte{data}, caption, markup); err == nil {
+			return
+		} else {
+			slog.Warn("Отправка фотографии", "chat_id", id, "error", err)
+		}
+	} else if len(item.Photos) > 1 {
+		// An album cannot have an inline keyboard. Send its description with the button below it.
+		b.photos(ctx, id, item.Photos)
+	}
+	b.send(ctx, b.client, id, caption, markup)
+}
+
 func (b bot) photosWithCaption(ctx context.Context, id int64, paths []photo, caption string) {
 	const albumSize = 10
 	failed := false
@@ -147,7 +162,7 @@ func (b bot) photosWithCaption(ctx context.Context, id int64, paths []photo, cap
 		if len(album) == 0 {
 			continue
 		}
-		if err := b.client.sendPhotos(ctx, id, album, captionPending); err != nil {
+		if err := b.client.sendPhotos(ctx, id, album, captionPending, nil); err != nil {
 			slog.Warn("Отправка фотографий", "chat_id", id, "error", err)
 			failed = true
 		}
