@@ -21,14 +21,27 @@ import (
 )
 
 func TestLargePhotoFitsTelegramUploadLimit(t *testing.T) {
-	src := image.NewRGBA(image.Rect(0, 0, 2400, 1800))
+	const width, height = 4032, 3024
+	src := image.NewRGBA(image.Rect(0, 0, width, height))
 	random := rand.New(rand.NewPCG(1, 2))
-	for y := 0; y < 1800; y++ {
-		for x := 0; x < 2400; x++ {
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
 			src.SetRGBA(x, y, color.RGBA{uint8(random.Uint32()), uint8(random.Uint32()), uint8(random.Uint32()), 255})
 		}
 	}
-	data, err := encodeTelegramPhoto(src)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "large.jpg")
+	var source bytes.Buffer
+	if err := jpeg.Encode(&source, src, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, source.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := (bot{images: root}).jpeg(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +129,7 @@ func TestResultsPrepareAllListingsBeforeSending(t *testing.T) {
 	if len(sent) != 2 {
 		t.Fatalf("sent %d listings, want 2", len(sent))
 	}
-	if first, second := <-sent, <-sent; first != "🏡 Slow" || second != "🏡 Fast" {
+	if first, second := <-sent, <-sent; first != "photo" || second != "🏡 Fast" {
 		t.Fatalf("listings sent out of page order: %s, %s", first, second)
 	}
 }

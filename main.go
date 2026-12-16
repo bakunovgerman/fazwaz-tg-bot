@@ -116,7 +116,6 @@ func runWithClients(ctx context.Context, cfg config, tgClient, backendClient *ht
 		defer cancel()
 		if err := app.client.call(setupCtx, "setMyCommands", map[string]any{"commands": []map[string]string{
 			{"command": "start", "description": "Открыть главное меню"},
-			{"command": "menu", "description": "Вернуться в главное меню"},
 		}}, nil); err != nil {
 			slog.Warn("Настройка меню команд", "error", err)
 		}

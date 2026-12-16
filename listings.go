@@ -8,7 +8,6 @@ import (
 	"image"
 	"image/jpeg"
 	_ "image/png"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -327,14 +326,14 @@ func (b bot) jpeg(ctx context.Context, name string) ([]byte, error) {
 		if err := cmd.Run(); err != nil {
 			return nil, err
 		}
-		img, err = decodePhoto(bytes.NewReader(pngData.Bytes()))
+		img, _, err = image.Decode(bytes.NewReader(pngData.Bytes()))
 	case ".jpg", ".jpeg", ".png":
 		file, openErr := os.Open(path)
 		if openErr != nil {
 			return nil, openErr
 		}
 		defer file.Close()
-		img, err = decodePhoto(file)
+		img, _, err = image.Decode(file)
 	default:
 		return nil, fmt.Errorf("неподдерживаемый формат фотографии")
 	}
@@ -379,22 +378,6 @@ func resizePhoto(src image.Image, width, height int) image.Image {
 		}
 	}
 	return dst
-}
-
-func decodePhoto(file io.ReadSeeker) (image.Image, error) {
-	cfg, _, err := image.DecodeConfig(file)
-	if err != nil {
-		return nil, err
-	}
-	const maxPixels = 8_000_000
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPixels/cfg.Height {
-		return nil, fmt.Errorf("фотография слишком большая")
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	img, _, err := image.Decode(file)
-	return img, err
 }
 
 type boundedPhotoBuffer struct {

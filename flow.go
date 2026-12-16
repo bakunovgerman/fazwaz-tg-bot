@@ -189,7 +189,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 		case "check_in", "check_out", "term":
 			return b.requestInput(ctx, id, s, m)
 		default:
-			b.send(ctx, b.client, id, "Выберите действие с помощью кнопок или введите /menu.", nil)
+			b.send(ctx, b.client, id, "Выберите действие с помощью кнопок или введите /start.", nil)
 		}
 		return nil
 	}

@@ -21,7 +21,8 @@ func (b bot) beginRequest(ctx context.Context, id int64, s *session) {
 	}
 	s.stage = "request"
 	b.screen(ctx, id, s, "Что удобнее указать для заявки? Она отправится сразу после ввода даты выезда или срока аренды.",
-		[]button{{"Даты заезда и выезда", "dates"}, {"Желаемый срок аренды", "term"}},
+		[]button{{"Даты заезда и выезда", "dates"}},
+		[]button{{"Желаемый срок аренды", "term"}},
 		[]button{{"Назад", "back_request"}}, menuRow())
 }
 
