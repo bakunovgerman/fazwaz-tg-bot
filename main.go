@@ -26,6 +26,7 @@ type config struct {
 	BackendURL   string  `json:"backend_url"`
 	ImagesRoot   string  `json:"images_root"`
 	Welcome      string  `json:"welcome_message"`
+	StateDB      string  `json:"state_db"`
 }
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
@@ -90,52 +91,39 @@ func runWithClients(ctx context.Context, cfg config, tgClient, backendClient *ht
 	if err != nil {
 		return errors.New("установите dwebp для преобразования фотографий WebP")
 	}
+	statePath := cfg.StateDB
+	if statePath == "" {
+		statePath = filepath.Join(os.Getenv("STATE_DIRECTORY"), "bot-state.db")
+	}
+	pending, err := openSubmissions(statePath)
+	if err != nil {
+		return err
+	}
+	defer pending.db.Close()
 	app := bot{
 		client:   telegram{token: cfg.ClientToken, http: tgClient, role: "client"},
 		manager:  telegram{token: cfg.ManagerToken, http: tgClient, role: "manager"},
 		api:      apiClient{cfg.BackendURL, backendClient},
 		managers: cfg.Managers, images: images, decoder: decoder,
 		welcome:      cfg.Welcome,
+		submissions:  pending,
 		errorPreview: os.Getenv("BOT_ERROR_PREVIEW") == "1",
 	}
-	slog.Info("bot.starting", "workers", 16)
-	if err := app.client.call(ctx, "setMyCommands", map[string]any{"commands": []map[string]string{
-		{"command": "start", "description": "Открыть главное меню"},
-		{"command": "menu", "description": "Вернуться в главное меню"},
-	}}, nil); err != nil {
-		slog.Warn("Настройка меню команд", "error", err)
-	}
+	slog.Info("bot.starting")
 	var workers sync.WaitGroup
-	type queuedUpdate struct {
-		ctx      context.Context
-		update   update
-		queuedAt time.Time
-	}
-	var queues [16]chan queuedUpdate
-	for i := range queues {
-		queue := make(chan queuedUpdate, 32)
-		queues[i] = queue
-		workers.Go(func() {
-			sessions := map[int64]*session{}
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case item := <-queue:
-					u := item.update
-					id := u.privateUser()
-					if sessions[id] == nil {
-						sessions[id] = &session{}
-					}
-					stage := sessions[id].stage
-					start := time.Now()
-					logFor(item.ctx).Info("update.processing", "stage", stage, "queue_ms", elapsedMS(item.queuedAt))
-					app.handle(item.ctx, id, sessions[id], u)
-					logFor(item.ctx).Info("update.processed", "stage_before", stage, "stage_after", sessions[id].stage, "duration_ms", elapsedMS(start))
-				}
-			}
-		})
-	}
+	workers.Go(func() {
+		setupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := app.client.call(setupCtx, "setMyCommands", map[string]any{"commands": []map[string]string{
+			{"command": "start", "description": "Открыть главное меню"},
+			{"command": "menu", "description": "Вернуться в главное меню"},
+		}}, nil); err != nil {
+			slog.Warn("Настройка меню команд", "error", err)
+		}
+	})
+	workers.Go(func() { app.processSubmissions(ctx) })
+	workers.Go(func() { app.processNotifications(ctx) })
+	dispatcher := updateDispatcher{app: app, ctx: ctx, workers: &workers, queues: make(map[int64]chan queuedUpdate)}
 	workers.Go(func() {
 		app.manager.poll(ctx, "manager", []string{"message"}, func(updateCtx context.Context, u update) {
 			start := time.Now()
@@ -156,17 +144,7 @@ func runWithClients(ctx context.Context, cfg config, tgClient, backendClient *ht
 			app.send(updateCtx, app.manager, id, "Доступ ограничен.", nil)
 		})
 	})
-	app.client.poll(ctx, "client", []string{"message", "callback_query"}, func(updateCtx context.Context, u update) {
-		id := u.privateUser()
-		if id <= 0 {
-			logFor(updateCtx).Info("update.skipped", "reason", "not_private_user")
-			return
-		}
-		select {
-		case <-ctx.Done():
-		case queues[id%int64(len(queues))] <- queuedUpdate{updateCtx, u, time.Now()}:
-		}
-	})
+	app.client.pollWithCommit(ctx, "client", []string{"message", "callback_query"}, dispatcher.accept)
 	workers.Wait()
 	return nil
 }

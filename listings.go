@@ -7,7 +7,8 @@ import (
 	"html"
 	"image"
 	"image/jpeg"
-	"image/png"
+	_ "image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 
 func (b bot) details(ctx context.Context, id int64, s *session) {
 	stopProgress := b.progress(ctx, id, s, func(dots int) string {
-		return "📋 <b>Загружаем объявление" + strings.Repeat(".", dots) + "</b>\n\nПодготавливаем все фотографии и описание."
+		return "📋 <b>Загружаем объявление" + strings.Repeat(".", dots) + "</b>\n\nПодготавливаем фотографии и описание."
 	})
 	var item listing
 	if err := b.api.call(ctx, detailPath(s.unit), nil, &item); err != nil {
@@ -80,18 +81,31 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	}
 	details := strings.Join(lines, "\n")
 	description := strings.TrimSpace(item.Description)
-	photos, photosFailed := b.preparePhotos(ctx, item.Photos)
+	photoCtx, cancelPhotos := context.WithTimeout(ctx, 25*time.Second)
+	defer cancelPhotos()
+	release, available := reserveGallery(photoCtx, len(item.Photos) > 0)
+	defer release()
+	var photos [][]byte
+	photosFailed := !available
+	if available {
+		photos, photosFailed = b.preparePhotos(photoCtx, item.Photos)
+	}
 	stopProgress()
 	if ctx.Err() != nil {
 		return
 	}
-	b.clearPrompt(ctx, id, s)
+	b.clearListingProgress(ctx, id, s)
 	title := html.EscapeString(truncateUTF16(item.Title, 3900))
 	header := fmt.Sprintf("📋 <b>Подробная информация</b>\n\n🏡 %s\n💰 %d ₽ в месяц", title, item.Price)
 	if err := b.client.sendHTML(ctx, id, header); err != nil {
 		logFor(ctx).Warn("listing.header_failed", "error", err)
 	}
-	b.photos(ctx, id, photos, photosFailed)
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelUpload()
+	if !b.photos(uploadCtx, id, photos) || photosFailed {
+		b.send(ctx, b.client, id, "Часть фотографий сейчас недоступна.", nil)
+	}
+	release()
 	if description != "" {
 		if details != "" {
 			details += "\n\n"
@@ -145,25 +159,30 @@ func messageChunks(text string, limit int) []string {
 }
 
 type preparedListing struct {
-	caption string
-	markup  any
-	photos  [][]byte
+	unitID         int64
+	caption        string
+	markup         any
+	photos         [][]byte
+	expectedPhotos int
 }
+
+const maxListingPhotos = 5
 
 func (b bot) prepareListing(ctx context.Context, item listing, nonce string) preparedListing {
 	card := preparedListing{
-		caption: listingCaption(item),
-		markup:  map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}},
+		unitID:         item.ID,
+		caption:        listingCaption(item),
+		markup:         map[string]any{"inline_keyboard": [][]button{{{"📋 Подробнее", nonce + "detail:" + number(item.ID)}}}},
+		expectedPhotos: min(maxListingPhotos, len(item.Photos)),
 	}
-	const maxListingPhotos = 5
-	card.photos = make([][]byte, 0, min(maxListingPhotos, len(item.Photos)))
-	for _, photo := range item.Photos {
+	card.photos = make([][]byte, 0, card.expectedPhotos)
+	for index, photo := range item.Photos {
 		if ctx.Err() != nil {
 			break
 		}
 		data, err := b.jpeg(ctx, photo.Path)
 		if err != nil {
-			logFor(ctx).Warn("photo.read_failed", "reason", fileFailure(err))
+			logFor(ctx).Warn("photo.read_failed", "unit_id", item.ID, "photo_index", index+1, "reason", fileFailure(err))
 			continue
 		}
 		card.photos = append(card.photos, data)
@@ -175,27 +194,57 @@ func (b bot) prepareListing(ctx context.Context, item listing, nonce string) pre
 }
 
 func (b bot) sendListing(ctx context.Context, id int64, card preparedListing) {
+	b.sendListingWithPhotos(ctx, ctx, id, card)
+}
+
+func (b bot) sendListingWithPhotos(ctx, photoCtx context.Context, id int64, card preparedListing) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
+	logger := logFor(ctx).With("unit_id", card.unitID, "prepared_photos", len(card.photos), "expected_photos", card.expectedPhotos)
+	photoSent := true
 	if len(card.photos) == 1 {
-		if err := b.client.sendPhotos(ctx, id, card.photos, card.caption, card.markup); err == nil {
-			return
+		if err := b.client.sendPhotos(photoCtx, id, card.photos, card.caption, card.markup); err == nil {
+			logger.Info("listing.photos_sent")
+			return len(card.photos) == card.expectedPhotos
 		} else {
-			logFor(ctx).Warn("photo.send_failed", "error", err)
+			logger.Warn("photo.send_failed", "error", err)
+			photoSent = false
 		}
 	} else if len(card.photos) > 1 {
 		// Telegram albums do not support inline keyboards.
-		if err := b.client.sendPhotos(ctx, id, card.photos, "", nil); err != nil {
-			logFor(ctx).Warn("photo.album_failed", "error", err)
+		if err := b.client.sendPhotos(photoCtx, id, card.photos, "", nil); err != nil {
+			logger.Warn("photo.album_failed", "error", err)
+			photoSent = false
+		} else {
+			logger.Info("listing.photos_sent")
 		}
 	}
 	b.send(ctx, b.client, id, card.caption, card.markup)
+	return photoSent && len(card.photos) == card.expectedPhotos
 }
 
-// Prepare the entire gallery before sending anything, preserving the backend order.
-// Limit concurrent decoders so large galleries do not launch a process per photo.
+const maxGalleryPhotos = 10
+
+var gallerySlots = make(chan struct{}, 4)
+var decoderSlots = make(chan struct{}, 3)
+
+func reserveGallery(ctx context.Context, hasPhotos bool) (release func(), available bool) {
+	if !hasPhotos {
+		return func() {}, true
+	}
+	select {
+	case gallerySlots <- struct{}{}:
+		return sync.OnceFunc(func() { <-gallerySlots }), true
+	case <-ctx.Done():
+		logFor(ctx).Warn("photo.gallery_slot_timeout")
+		return func() {}, false
+	}
+}
+
+// Retain the first album in catalog order and preserve the text on photo errors.
 func (b bot) preparePhotos(ctx context.Context, paths []photo) ([][]byte, bool) {
+	paths = paths[:min(maxGalleryPhotos, len(paths))]
 	photos := make([][]byte, len(paths))
 	var workers sync.WaitGroup
 	const concurrency = 4
@@ -224,18 +273,15 @@ func (b bot) preparePhotos(ctx context.Context, paths []photo) ([][]byte, bool) 
 	return ready, failed
 }
 
-func (b bot) photos(ctx context.Context, id int64, photos [][]byte, failed bool) {
-	const albumSize = 10
-	for offset := 0; offset < len(photos) && ctx.Err() == nil; offset += albumSize {
-		album := photos[offset:min(offset+albumSize, len(photos))]
-		if err := b.client.sendPhotos(ctx, id, album, "", nil); err != nil {
-			logFor(ctx).Warn("photo.album_failed", "error", err)
-			failed = true
-		}
+func (b bot) photos(ctx context.Context, id int64, photos [][]byte) bool {
+	if len(photos) == 0 {
+		return true
 	}
-	if failed {
-		b.send(ctx, b.client, id, "Часть фотографий сейчас недоступна.", nil)
+	if err := b.client.sendPhotos(ctx, id, photos, "", nil); err != nil {
+		logFor(ctx).Warn("photo.album_failed", "error", err)
+		return false
 	}
+	return true
 }
 
 func utf16Length(text string) int {
@@ -266,43 +312,102 @@ func (b bot) jpeg(ctx context.Context, name string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	select {
+	case decoderSlots <- struct{}{}:
+		defer func() { <-decoderSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	var img image.Image
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".webp":
-		pngData, err := exec.CommandContext(ctx, b.decoder, path, "-resize", "1600", "0", "-quiet", "-o", "-").Output()
-		if err != nil {
+		cmd := exec.CommandContext(ctx, b.decoder, path, "-resize", "960", "0", "-quiet", "-o", "-")
+		pngData := boundedPhotoBuffer{remaining: 16 << 20}
+		cmd.Stdout = &pngData
+		if err := cmd.Run(); err != nil {
 			return nil, err
 		}
-		img, err = png.Decode(bytes.NewReader(pngData))
-		if err != nil {
-			return nil, err
+		img, err = decodePhoto(bytes.NewReader(pngData.Bytes()))
+	case ".jpg", ".jpeg", ".png":
+		file, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, openErr
 		}
-	case ".jpg", ".jpeg":
-		file, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		img, err = jpeg.Decode(file)
-		_ = file.Close()
-		if err != nil {
-			return nil, err
-		}
-	case ".png":
-		file, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		img, err = png.Decode(file)
-		_ = file.Close()
-		if err != nil {
-			return nil, err
-		}
+		defer file.Close()
+		img, err = decodePhoto(file)
 	default:
 		return nil, fmt.Errorf("неподдерживаемый формат фотографии")
 	}
-	var out bytes.Buffer
-	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 86}); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return encodeTelegramPhoto(img)
+}
+
+func encodeTelegramPhoto(img image.Image) ([]byte, error) {
+	const maxSide = 1280
+	for {
+		bounds := img.Bounds()
+		width, height := bounds.Dx(), bounds.Dy()
+		if longest := max(width, height); longest > maxSide {
+			width = max(1, width*maxSide/longest)
+			height = max(1, height*maxSide/longest)
+			img = resizePhoto(img, width, height)
+		}
+		for _, quality := range []int{82, 70, 55} {
+			out := boundedPhotoBuffer{remaining: 512 << 10}
+			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err == nil {
+				return out.Bytes(), nil
+			}
+		}
+		if width == 1 && height == 1 {
+			return nil, fmt.Errorf("не удалось подготовить фотографию")
+		}
+		img = resizePhoto(img, max(1, width*3/4), max(1, height*3/4))
+	}
+}
+
+func resizePhoto(src image.Image, width, height int) image.Image {
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	bounds := src.Bounds()
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			// Sample the center of each destination pixel.
+			sx := bounds.Min.X + (2*x+1)*bounds.Dx()/(2*width)
+			sy := bounds.Min.Y + (2*y+1)*bounds.Dy()/(2*height)
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst
+}
+
+func decodePhoto(file io.ReadSeeker) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(file)
+	if err != nil {
+		return nil, err
+	}
+	const maxPixels = 8_000_000
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPixels/cfg.Height {
+		return nil, fmt.Errorf("фотография слишком большая")
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(file)
+	return img, err
+}
+
+type boundedPhotoBuffer struct {
+	buffer    bytes.Buffer
+	remaining int
+}
+
+func (b *boundedPhotoBuffer) Bytes() []byte { return b.buffer.Bytes() }
+
+func (b *boundedPhotoBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.remaining {
+		return 0, fmt.Errorf("фотография превышает лимит размера")
+	}
+	b.remaining -= len(p)
+	return b.buffer.Write(p)
 }

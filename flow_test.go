@@ -61,11 +61,9 @@ func TestSearchFilterChoices(t *testing.T) {
 	}
 }
 
-func TestSearchProgressAndParallelListings(t *testing.T) {
+func TestSearchProgressAndOrderedListings(t *testing.T) {
 	var calls []string
 	var mu sync.Mutex
-	var started int
-	allStarted := make(chan struct{})
 	record := func(call string) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -86,17 +84,7 @@ func TestSearchProgressAndParallelListings(t *testing.T) {
 			if body["disable_notification"] != true {
 				t.Error("listing notification must be silent")
 			}
-			mu.Lock()
-			started++
-			if started == listingsPerPage {
-				close(allStarted)
-			}
-			mu.Unlock()
-			select {
-			case <-allStarted:
-			case <-r.Context().Done():
-				return nil, r.Context().Err()
-			}
+
 		}
 		return respond(`{"ok":true,"result":{"message_id":10}}`), nil
 	})}
@@ -129,11 +117,6 @@ func TestSearchProgressAndParallelListings(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	b.results(ctx, 1, s, true)
-	select {
-	case <-allStarted:
-	default:
-		t.Fatal("listing sends did not overlap")
-	}
 	// Ignore animation updates while the search is running.
 	filtered := make([]string, 0, len(calls))
 	for _, call := range calls {
@@ -146,18 +129,12 @@ func TestSearchProgressAndParallelListings(t *testing.T) {
 	if len(calls) < 9 || !strings.Contains(calls[0], "Ищем объявления") || calls[1] != "/api/v1/listings" {
 		t.Fatalf("search loading order: %v", calls)
 	}
-	for _, title := range []string{"A", "B", "C", "D", "E"} {
-		count := 0
-		for _, call := range calls[3:8] {
-			if strings.HasPrefix(call, "sendMessage 🏡 "+title+"\n") {
-				count++
-			}
-		}
-		if count != 1 {
-			t.Fatalf("expected listing %s once: %v", title, calls)
-		}
+	if calls[3] != "deleteMessage " {
+		t.Fatalf("progress must be removed before listings are sent: %v", calls)
 	}
-	if calls[8] != "deleteMessage " {
-		t.Fatalf("progress removed before listings were sent: %v", calls)
+	for i, title := range []string{"A", "B", "C", "D", "E"} {
+		if !strings.HasPrefix(calls[4+i], "sendMessage 🏡 "+title+"\n") {
+			t.Fatalf("expected listing %s at position %d: %v", title, i+1, calls)
+		}
 	}
 }

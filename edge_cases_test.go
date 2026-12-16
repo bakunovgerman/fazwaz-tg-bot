@@ -116,7 +116,7 @@ func TestRequestNavigationAndValidation(t *testing.T) {
 	ctx := context.Background()
 	s := &session{stage: "detail", unit: 6, page: 2, total: 2}
 	b.beginRequest(ctx, 7, s)
-	b.requestAction(ctx, 7, s, user{}, "dates")
+	b.requestAction(ctx, 7, s, "dates")
 	if s.stage != "check_in" {
 		t.Fatal(s.stage)
 	}
@@ -136,24 +136,20 @@ func TestRequestNavigationAndValidation(t *testing.T) {
 	if s.stage != "menu" {
 		t.Fatal(s.stage)
 	}
-	s.stage = "phone"
-	b.returnFromRequest(ctx, 7, s)
 	s.stage = "term"
 	b.requestInput(ctx, 7, s, &message{Text: strings.Repeat("я", 121)})
 	if s.stage != "term" {
 		t.Fatal(s.stage)
 	}
-	s.stage = "phone"
-	b.requestInput(ctx, 7, s, &message{Contact: &contact{UserID: 7, Number: "bad"}})
-	b.requestInput(ctx, 7, s, &message{Text: "bad"})
-	if s.stage != "phone" {
+	b.submissions = testSubmissions(t)
+	s.request = rentalRequest{Key: key(), TelegramID: 7, Term: "3 месяца"}
+	if err := b.requestInput(ctx, 7, s, &message{Text: "3 месяца", From: user{ID: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if s.stage != "submitted" {
 		t.Fatal(s.stage)
 	}
-	b.requestInput(ctx, 7, s, &message{Text: sendWithoutPhone, From: user{ID: 7}})
-	if s.stage != "request_sent" {
-		t.Fatal(s.stage)
-	}
-	b.requestAction(ctx, 7, s, user{}, "send_request")
+
 }
 
 func TestDiagnosticAndUpdateVariants(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -23,20 +24,22 @@ type bot struct {
 	decoder      string
 	welcome      string
 	errorPreview bool
+	submissions  *submissions
 }
 
 type session struct {
-	stage        string
-	nonce        string
-	promptID     int
-	filters      searchFilters
-	page         int
-	total        int
-	unit         int64
-	request      rentalRequest
-	returnTo     string
-	source       string
-	pendingStart bool
+	stage         string
+	nonce         string
+	promptID      int
+	filters       searchFilters
+	page          int
+	total         int
+	unit          int64
+	request       rentalRequest
+	returnTo      string
+	source        string
+	pendingStart  bool
+	startUpdateID int64
 }
 
 func key() string {
@@ -46,7 +49,6 @@ func key() string {
 }
 
 var sourcePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-var removeKeyboard = map[string]bool{"remove_keyboard": true}
 
 const listingsPerPage = 5
 
@@ -110,6 +112,21 @@ func (b bot) clearPrompt(ctx context.Context, id int64, s *session) {
 	}
 }
 
+func (b bot) clearListingProgress(ctx context.Context, id int64, s *session) {
+	if s.promptID == 0 {
+		return
+	}
+	err := b.client.delete(ctx, id, s.promptID)
+	var apiErr telegramError
+	if err == nil || (errors.As(err, &apiErr) && apiErr.description == "message to delete not found") {
+		s.promptID = 0
+		return
+	}
+	if _, err := b.client.edit(ctx, id, s.promptID, "Загрузка завершена.", nil); err != nil {
+		logFor(ctx).Warn("listing.progress_cleanup_failed", "error", err)
+	}
+}
+
 func menuRow() []button { return []button{{"Главное меню", "menu"}} }
 
 func (b bot) menu(ctx context.Context, id int64, s *session) {
@@ -127,7 +144,7 @@ func (b bot) menu(ctx context.Context, id int64, s *session) {
 }
 
 func (b bot) register(ctx context.Context, id int64, s *session, u user) {
-	if err := b.api.start(ctx, u, s.source); err != nil {
+	if err := b.api.start(ctx, u, s.source, s.startUpdateID); err != nil {
 		logFor(ctx).Warn("client.register_failed", "error", err)
 		b.serverError(ctx, id, s, []button{{"🔄 Повторить", "start"}})
 		return
@@ -135,47 +152,50 @@ func (b bot) register(ctx context.Context, id int64, s *session, u user) {
 	b.menu(ctx, id, s)
 }
 
-func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
+func (b bot) closePrompt(ctx context.Context, id int64, s *session) {
+	cleanup, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	b.clearPrompt(cleanup, id, s)
+}
+
+func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
+	ctx = context.WithValue(ctx, analyticsUpdateKey{}, u.ID)
 	if m := u.Message; m != nil {
 		if b.errorPreview && strings.TrimSpace(m.Text) == "/test_error" {
 			b.serverError(ctx, id, s)
-			return
+			return nil
 		}
 		if source, start := startCommand(m.Text); start {
-			if s.stage == "phone" {
-				b.send(ctx, b.client, id, "Открываю главное меню.", removeKeyboard)
-			}
-			*s = session{pendingStart: true, promptID: s.promptID}
+			b.closePrompt(ctx, id, s)
+			*s = session{pendingStart: true, startUpdateID: u.ID}
 			if sourcePattern.MatchString(source) {
 				s.source = source
 			}
 			b.register(ctx, id, s, m.From)
-			return
+			return nil
 		}
-		if strings.TrimSpace(m.Text) == "/menu" && !s.pendingStart && s.stage != "" {
-			if s.stage == "phone" {
-				b.send(ctx, b.client, id, "Открываю главное меню.", removeKeyboard)
-			}
+		if menuCommand(m.Text) {
+			b.closePrompt(ctx, id, s)
 			b.menu(ctx, id, s)
-			return
+			return nil
 		}
 		if s.stage == "" {
 			b.send(ctx, b.client, id, "Нажмите /start, чтобы открыть витрину.", nil)
-			return
+			return nil
 		}
 		switch s.stage {
 		case "price_min", "price_max":
 			b.budget(ctx, id, s, m.Text)
-		case "check_in", "check_out", "term", "phone":
-			b.requestInput(ctx, id, s, m)
+		case "check_in", "check_out", "term":
+			return b.requestInput(ctx, id, s, m)
 		default:
 			b.send(ctx, b.client, id, "Выберите действие с помощью кнопок или введите /menu.", nil)
 		}
-		return
+		return nil
 	}
 	c := u.Callback
 	if c == nil {
-		return
+		return nil
 	}
 	action, valid := strings.CutPrefix(c.Data, s.nonce)
 	valid = valid && s.nonce != ""
@@ -187,7 +207,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 		logFor(ctx).Debug("callback.answer_failed", "error", err)
 	}
 	if !valid {
-		return
+		return nil
 	}
 	switch action {
 	case "start":
@@ -195,9 +215,6 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 			b.register(ctx, id, s, c.From)
 		}
 	case "menu":
-		if s.stage == "phone" {
-			b.send(ctx, b.client, id, "Открываю главное меню.", removeKeyboard)
-		}
 		b.menu(ctx, id, s)
 	case "search":
 		s.filters = searchFilters{Sort: "price_asc"}
@@ -223,21 +240,22 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) {
 		b.beginRequest(ctx, id, s)
 	case "back_request":
 		b.returnFromRequest(ctx, id, s)
-	case "dates", "term", "send_request":
-		b.requestAction(ctx, id, s, c.From, action)
+	case "dates", "term":
+		b.requestAction(ctx, id, s, action)
 	default:
 		if value, ok := strings.CutPrefix(action, "detail:"); ok {
 			if unit, err := strconv.ParseInt(value, 10, 64); err == nil && unit > 0 && s.stage == "results" {
 				s.unit = unit
 				b.details(ctx, id, s)
 			}
-			return
+			return nil
 		}
 		value, ok := strings.CutPrefix(action, "set:")
 		if ok {
 			b.chooseFilter(ctx, id, s, value)
 		}
 	}
+	return nil
 }
 
 func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage string) {
@@ -386,7 +404,10 @@ func (b bot) promptSort(ctx context.Context, id int64, s *session) {
 
 func (b bot) event(ctx context.Context, id int64, eventType string, data map[string]any) {
 	data["telegram_user_id"], data["event_type"] = id, eventType
-	if err := b.api.call(ctx, "/api/v1/events", data, nil); err != nil {
+	if updateID, _ := ctx.Value(analyticsUpdateKey{}).(int64); updateID > 0 {
+		data["update_id"] = updateID
+	}
+	if err := b.api.analytics(ctx, "/api/v1/events", data); err != nil {
 		logFor(ctx).Warn("event.record_failed", "event_type", eventType, "error", err)
 	}
 }
@@ -418,7 +439,7 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	}
 	s.stage, s.total, s.unit = "results", pages, 0
 	if newSearch {
-		b.event(ctx, id, "search", map[string]any{"filters": s.filters})
+		b.event(ctx, id, "search", map[string]any{"filters": s.filters, "result_count": page.Total})
 	}
 	controls := []button{{"⚙️ Фильтры", "search"}, {"↕️ Сортировка", "sort"}}
 	if len(page.Items) == 0 {
@@ -433,31 +454,50 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	rows = append(rows, controls, menuRow())
 	detailNonce := key()[:12] + ":"
 	s.nonce = detailNonce
-	prepared := make([]preparedListing, len(page.Items))
+	photoCtx, cancelPhotos := context.WithTimeout(ctx, 25*time.Second)
+	defer cancelPhotos()
+	hasPhotos := false
+	for _, item := range page.Items {
+		hasPhotos = hasPhotos || len(item.Photos) > 0
+	}
+	release, available := reserveGallery(photoCtx, hasPhotos)
+	defer release()
+	prepared := make([]preparedListing, min(listingsPerPage, len(page.Items)))
 	var preparation sync.WaitGroup
-	for i, item := range page.Items {
+	for i := range prepared {
+		item := page.Items[i]
+		if !available {
+			item.Photos = nil
+		}
 		preparation.Go(func() {
-			prepared[i] = b.prepareListing(ctx, item, detailNonce)
+			prepared[i] = b.prepareListing(photoCtx, item, detailNonce)
+			prepared[i].expectedPhotos = min(maxListingPhotos, len(page.Items[i].Photos))
 		})
 	}
 	preparation.Wait()
+	cancelPhotos()
+	stopProgress()
 	if ctx.Err() != nil {
-		stopProgress()
 		return
 	}
+	b.clearListingProgress(ctx, id, s)
 	cards := b
 	cards.client.silent = true
-	var sends sync.WaitGroup
+	missingPhotos := false
 	for _, card := range prepared {
-		sends.Go(func() {
-			cards.sendListing(ctx, id, card)
-		})
+		uploadCtx, cancelUpload := context.WithTimeout(ctx, 15*time.Second)
+		if !cards.sendListingWithPhotos(ctx, uploadCtx, id, card) {
+			missingPhotos = true
+		}
+		cancelUpload()
 	}
-	sends.Wait()
-	stopProgress()
-	b.clearPrompt(ctx, id, s)
+	release()
 	offset := (s.page - 1) * listingsPerPage
-	b.screenWithNonce(ctx, id, s, detailNonce, fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(page.Items), page.Total, s.page, s.total), rows)
+	message := fmt.Sprintf("🏠 Объявления %d–%d из %d · страница %d из %d", offset+1, offset+len(prepared), page.Total, s.page, s.total)
+	if missingPhotos {
+		message += "\n\nЧасть фотографий не удалось загрузить."
+	}
+	b.screenWithNonce(ctx, id, s, detailNonce, message, rows)
 }
 
 func pageButtons(s *session) []button {

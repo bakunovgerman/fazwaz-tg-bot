@@ -289,6 +289,13 @@ func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, cap
 }
 
 func (t telegram) poll(ctx context.Context, name string, allowed []string, dispatch func(context.Context, update)) {
+	t.pollWithCommit(ctx, name, allowed, func(ctx context.Context, u update) error {
+		dispatch(ctx, u)
+		return nil
+	})
+}
+
+func (t telegram) pollWithCommit(ctx context.Context, name string, allowed []string, dispatch func(context.Context, update) error) {
 	var offset int64
 	connected := false
 	backoff := 3 * time.Second
@@ -318,7 +325,11 @@ func (t telegram) poll(ctx context.Context, name string, allowed []string, dispa
 		for _, u := range updates {
 			updateCtx := withUpdateLog(ctx, name, u)
 			logFor(updateCtx).Info("update.received")
-			dispatch(updateCtx, u)
+			if err := dispatch(updateCtx, u); err != nil {
+				logFor(updateCtx).Error("update.commit_failed", "error", err)
+				wait(ctx, time.Second)
+				break
+			}
 			offset = u.ID + 1
 		}
 	}
@@ -339,4 +350,9 @@ func startCommand(text string) (string, bool) {
 	command, args, _ := strings.Cut(strings.TrimSpace(text), " ")
 	command, _, _ = strings.Cut(command, "@")
 	return strings.TrimSpace(args), command == "/start"
+}
+
+func menuCommand(text string) bool {
+	command, _, _ := strings.Cut(strings.TrimSpace(text), "@")
+	return command == "/menu"
 }

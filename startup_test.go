@@ -105,12 +105,15 @@ func TestRunWithSimulatedPolling(t *testing.T) {
 		return conversationResponse(200, `{"ok":true,"result":{"message_id":10}}`), nil
 	})}
 	backend := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == notificationsPath+"next" {
+			return conversationResponse(200, `null`), nil
+		}
 		if r.URL.Path != "/api/v1/clients/start" {
 			t.Errorf("unexpected backend path %s", r.URL.Path)
 		}
 		return conversationResponse(200, `{}`), nil
 	})}
-	cfg := config{ClientToken: "123:abc", ManagerToken: "456:def", Managers: []int64{42}, BackendURL: "http://backend", ImagesRoot: root}
+	cfg := config{ClientToken: "123:abc", ManagerToken: "456:def", Managers: []int64{42}, BackendURL: "http://backend", ImagesRoot: root, StateDB: filepath.Join(root, "state.db")}
 	done := make(chan error, 1)
 	go func() { done <- runWithClients(ctx, cfg, client, backend) }()
 	roles := map[string]bool{}

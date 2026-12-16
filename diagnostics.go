@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -25,7 +24,7 @@ func updateKind(u update) string {
 		if _, ok := startCommand(u.Message.Text); ok {
 			return "start"
 		}
-		if strings.TrimSpace(u.Message.Text) == "/menu" {
+		if menuCommand(u.Message.Text) {
 			return "menu"
 		}
 		return "message"

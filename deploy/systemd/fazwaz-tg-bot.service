@@ -16,6 +16,8 @@ UMask=0027
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
+StateDirectory=fazwaz-tg-bot
+StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=true
 

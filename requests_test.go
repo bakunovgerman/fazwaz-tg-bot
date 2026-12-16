@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -45,53 +46,54 @@ func TestCheckInSendsNewCheckOutPrompt(t *testing.T) {
 	}
 }
 
-func TestRequestConfirmation(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		managerOK  bool
-		username   string
-		want       string
-		unexpected string
-	}{
-		{"delivered", true, "client", "Менеджер скоро свяжется с вами", "№"},
-		{"notification failed", false, "client", "не удалось уведомить менеджеров", "Менеджер скоро"},
-		{"no contact", true, "", "Контакт для ответа не указан", "Менеджер скоро"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			respond := func(status int, body string) *http.Response {
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+func TestSubmissionRequiresValidReceipt(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"id":0}`, `{"id":-3}`, `{"id":3} {}`} {
+		t.Run(raw, func(t *testing.T) {
+			sim := &botSimulation{}
+			b := sim.bot()
+			b.submissions = testSubmissions(t)
+			b.api.http = &http.Client{Transport: diagnosticTransport(func(*http.Request) (*http.Response, error) {
+				return conversationResponse(200, raw), nil
+			})}
+			req := rentalRequest{Key: key(), TelegramID: 7, Term: "3 месяца"}
+			if err := b.submissions.enqueue(t.Context(), req); err != nil {
+				t.Fatal(err)
 			}
-			var clientText string
-			client := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-				var body struct {
-					Text string `json:"text"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					return nil, err
-				}
-				clientText = body.Text
-				return respond(200, `{"ok":true,"result":{"message_id":20}}`), nil
-			})}
-			manager := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-				if !tc.managerOK {
-					return respond(403, `{"ok":false,"error_code":403,"description":"Forbidden"}`), nil
-				}
-				return respond(200, `{"ok":true,"result":{"message_id":21}}`), nil
-			})}
-			backend := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-				return respond(200, `{"id":3}`), nil
-			})}
-			b := bot{
-				client:   telegram{token: "client", http: client},
-				manager:  telegram{token: "manager", http: manager},
-				api:      apiClient{base: "http://backend", http: backend},
-				managers: []int64{42},
+			deliverQueuedRequest(t, b)
+			if len(sim.calls) != 0 {
+				t.Fatalf("invalid receipt confirmed: %v", sim.calls)
 			}
-			s := &session{stage: "confirm_request"}
-			b.saveRequest(context.Background(), 1, s, user{Username: tc.username})
-			if !strings.Contains(clientText, tc.want) || strings.Contains(clientText, tc.unexpected) || strings.Contains(clientText, "№") {
-				t.Fatalf("unexpected confirmation: %q", clientText)
+			pending, err := b.submissions.due(t.Context(), time.Now().Add(time.Minute))
+			if err != nil || len(pending) != 1 || pending[0].request.Key != req.Key {
+				t.Fatalf("pending = %+v, error = %v", pending, err)
 			}
 		})
 	}
+}
+
+func TestBotAcceptsTodayAtPhuketMidnight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sim := &botSimulation{}
+		b := sim.bot()
+		time.Sleep(17*time.Hour - time.Nanosecond)
+		for _, tc := range []struct{ date, stage string }{
+			{"2000-01-01", "check_out"}, {"1999-12-31", "check_in"},
+		} {
+			s := &session{stage: "check_in"}
+			b.requestInput(t.Context(), 7, s, &message{Text: tc.date})
+			if s.stage != tc.stage {
+				t.Fatalf("just before midnight: %s gave %s", tc.date, s.stage)
+			}
+		}
+		time.Sleep(time.Nanosecond)
+		for _, tc := range []struct{ date, stage string }{
+			{"2000-01-01", "check_in"}, {"2000-01-02", "check_out"},
+		} {
+			s := &session{stage: "check_in"}
+			b.requestInput(t.Context(), 7, s, &message{Text: tc.date})
+			if s.stage != tc.stage {
+				t.Fatalf("at midnight: %s gave %s", tc.date, s.stage)
+			}
+		}
+	})
 }

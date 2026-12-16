@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,27 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLargePhotoFitsTelegramUploadLimit(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 2400, 1800))
+	random := rand.New(rand.NewPCG(1, 2))
+	for y := 0; y < 1800; y++ {
+		for x := 0; x < 2400; x++ {
+			src.SetRGBA(x, y, color.RGBA{uint8(random.Uint32()), uint8(random.Uint32()), uint8(random.Uint32()), 255})
+		}
+	}
+	data, err := encodeTelegramPhoto(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > 512<<10 {
+		t.Fatalf("photo exceeds upload limit: %d", len(data))
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width > 1280 || cfg.Height > 1280 {
+		t.Fatalf("invalid photo dimensions: %+v, %v", cfg, err)
+	}
+}
 
 func TestResultsPrepareAllListingsBeforeSending(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -48,15 +70,15 @@ func TestResultsPrepareAllListingsBeforeSending(t *testing.T) {
 	respond := func(body string) *http.Response {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
 	}
-	sent := make(chan struct{}, 10)
+	sent := make(chan string, 10)
 	client := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/sendPhoto") {
-			sent <- struct{}{}
+			sent <- "photo"
 		} else if strings.HasSuffix(r.URL.Path, "/sendMessage") {
 			var body struct{ Text string }
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if strings.HasPrefix(body.Text, "🏡 ") {
-				sent <- struct{}{}
+				sent <- strings.SplitN(body.Text, "\n", 2)[0]
 			}
 		}
 		return respond(`{"ok":true,"result":{"message_id":10}}`), nil
@@ -94,6 +116,9 @@ func TestResultsPrepareAllListingsBeforeSending(t *testing.T) {
 	if len(sent) != 2 {
 		t.Fatalf("sent %d listings, want 2", len(sent))
 	}
+	if first, second := <-sent, <-sent; first != "🏡 Slow" || second != "🏡 Fast" {
+		t.Fatalf("listings sent out of page order: %s, %s", first, second)
+	}
 }
 
 func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
@@ -126,7 +151,13 @@ func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
 				expected = append(expected, data)
 			}
 			// An unavailable photo must not prevent the rest of the gallery or description.
-			item.Photos = append(item.Photos, photo{Path: filepath.Join(root, "missing.jpg")})
+			if len(item.Photos) >= maxGalleryPhotos {
+				// The missing image falls within the album that will actually be prepared.
+				item.Photos[maxGalleryPhotos-1] = photo{Path: filepath.Join(root, "missing.jpg")}
+				expected = expected[:maxGalleryPhotos-1]
+			} else {
+				item.Photos = append(item.Photos, photo{Path: filepath.Join(root, "missing.jpg")})
+			}
 			var calls []string
 			var received [][]byte
 			var albumSizes []int
@@ -165,9 +196,12 @@ func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
 						t.Fatal(err)
 					}
 					calls = append(calls, method+" "+body.Text)
+					if count == 1 && method == "deleteMessage" {
+						return respond(`{"ok":false,"error_code":400,"description":"Bad Request: message can't be deleted"}`), nil
+					}
 					if strings.Contains(body.Text, "Подробная информация") {
 						// Sending starts only after every source file has been read.
-						for _, p := range item.Photos[:count] {
+						for _, p := range item.Photos[:min(count, len(expected))] {
 							if err := os.Remove(p.Path); err != nil {
 								t.Fatal(err)
 							}
@@ -188,7 +222,7 @@ func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
 			if !reflect.DeepEqual(received, expected) {
 				t.Fatal("gallery contents or order changed")
 			}
-			if count == 23 && !reflect.DeepEqual(albumSizes, []int{10, 10, 3}) {
+			if count == 23 && !reflect.DeepEqual(albumSizes, []int{maxGalleryPhotos - 1}) {
 				t.Fatalf("album sizes = %v", albumSizes)
 			}
 			joined := strings.Join(calls, "\n")
@@ -196,6 +230,13 @@ func TestDetailsPreparesGalleryBeforeDelivery(t *testing.T) {
 				t.Fatalf("incomplete detail delivery: %v", calls)
 			}
 			lastPhoto := max(strings.LastIndex(joined, "sendMediaGroup"), strings.LastIndex(joined, "sendPhoto"))
+			cleanup := "deleteMessage "
+			if count == 1 {
+				cleanup = "editMessageText Загрузка завершена."
+			}
+			if index := strings.Index(joined, cleanup); lastPhoto >= 0 && (index < 0 || index > lastPhoto) {
+				t.Fatalf("progress must be cleared before photos are sent: %v", calls)
+			}
 			if strings.Index(joined, "Полное описание") < lastPhoto {
 				t.Fatal("description arrived before gallery completed")
 			}

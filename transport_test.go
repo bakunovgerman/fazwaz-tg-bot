@@ -61,17 +61,17 @@ func TestMessageRoutingVariants(t *testing.T) {
 	b.handle(ctx, 7, s, update{})
 	s.stage = "menu"
 	b.handle(ctx, 7, s, update{Message: &message{Text: "hello"}})
-	s.stage = "phone"
+	s.stage = "term"
 	b.handle(ctx, 7, s, update{Message: &message{Text: "/menu"}})
 	if s.stage != "menu" {
 		t.Fatal(s.stage)
 	}
-	s.stage = "phone"
+	s.stage = "term"
 	b.handle(ctx, 7, s, update{Message: &message{Text: "/start bad! ", From: user{ID: 7}}})
 	if s.stage != "menu" || s.source != "" {
 		t.Fatalf("%+v", s)
 	}
-	s.stage = "phone"
+	s.stage = "term"
 	b.handle(ctx, 7, s, update{Callback: &callback{Data: s.nonce + "menu"}})
 	if s.stage != "menu" {
 		t.Fatal(s.stage)

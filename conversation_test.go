@@ -72,7 +72,7 @@ func TestBudgetValidation(t *testing.T) {
 	}
 }
 
-func TestRequestDatesAndContactValidation(t *testing.T) {
+func TestRequestDatesSubmitWithoutUsername(t *testing.T) {
 	var saved rentalRequest
 	var saves int
 	client := &http.Client{Transport: diagnosticTransport(func(*http.Request) (*http.Response, error) {
@@ -89,6 +89,7 @@ func TestRequestDatesAndContactValidation(t *testing.T) {
 		return conversationResponse(200, `{"id":1}`), nil
 	})}
 	b := bot{client: telegram{token: "test", http: client}, api: apiClient{base: "http://backend", http: backend}}
+	b.submissions = testSubmissions(t)
 	s := &session{stage: "check_in", request: rentalRequest{Key: "stable", TelegramID: 7}}
 	ctx := context.Background()
 	input := func(m message) { m.From.ID = 7; b.requestInput(ctx, 7, s, &m) }
@@ -105,16 +106,13 @@ func TestRequestDatesAndContactValidation(t *testing.T) {
 	if s.stage != "check_out" || s.request.CheckOut != "" {
 		t.Fatalf("invalid checkout accepted: %+v", s)
 	}
-	input(message{Text: checkIn.AddDate(0, 0, 7).Format(time.DateOnly)})
-	if s.stage != "phone" {
-		t.Fatalf("expected contact prompt: %+v", s)
+	checkOut := checkIn.AddDate(0, 0, 7).Format(time.DateOnly)
+	input(message{Text: checkOut})
+	if s.stage != "submitted" {
+		t.Fatalf("expected automatic submission: %+v", s)
 	}
-	input(message{Contact: &contact{UserID: 99, Number: "+66123456789"}})
-	if s.stage != "phone" || s.request.Phone != "" || saves != 0 {
-		t.Fatalf("foreign contact accepted: %+v", s)
-	}
-	input(message{Contact: &contact{UserID: 7, Number: "+66 123456789"}})
-	if s.stage != "request_sent" || saves != 1 || saved.Key != "stable" || saved.Phone != "+66123456789" || saved.CheckIn != checkIn.Format(time.DateOnly) {
+	deliverQueuedRequest(t, b)
+	if saves != 1 || saved.Key != "stable" || saved.CheckIn != checkIn.Format(time.DateOnly) || saved.CheckOut != checkOut || saved.TelegramID != 7 {
 		t.Fatalf("unexpected result: session %+v, saved %+v, saves %d", s, saved, saves)
 	}
 }

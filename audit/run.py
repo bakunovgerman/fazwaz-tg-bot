@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 work, here, backend = map(Path, sys.argv[1:])
+pilot = os.environ.get('FAZWAZ_AUDIT_PILOT') == '1'
 print(os.uname(), 'logical_cpus', os.cpu_count(), flush=True)
 ppm = work / 'photo.ppm'
 ppm.write_bytes(b'P6\n320 180\n255\n' + b'\x99\x80\x42' * (320 * 180))
@@ -42,7 +43,7 @@ def quant(values):
     x = sorted(values)
     return [round(sum(x)/len(x), 2)] + [round(x[math.ceil(len(x)*p)-1], 2) for p in (.5,.95,.99)]
 
-for size in (120, 20000):
+for size in ((120,) if pilot else (120, 20000)):
     cat, ana = [work / f'{name}-{size}.sqlite' for name in ('catalog','analytics')]
     with sqlite3.connect(cat) as db:
         db.executescript((here/'fixture.sql').read_text())
@@ -83,23 +84,41 @@ for size in (120, 20000):
         else:
             raise RuntimeError('backend startup failed')
         with sqlite3.connect(ana) as db:
-            assert db.execute('SELECT * FROM events WHERE id=1').fetchone() == (1,1,'start',None,1234,None,None)
+            assert db.execute('SELECT * FROM events WHERE id=1').fetchone() == (1,1,'start',None,1234,None,None,None,None)
             assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
             assert db.execute('PRAGMA foreign_key_check').fetchall() == []
-            assert db.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall() == [(1,),(2,)]
+            assert db.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall() == [(1,),(2,),(3,)]
             print('MIGRATION', size, db.execute('SELECT count(*) FROM events').fetchone()[0], flush=True)
-        for n in (1,5,10,25,50,100):
+        for n in ((5,10) if pilot else (1,5,10,25,50,100)):
             before = counts()
             result = subprocess.run([work/'bot.test','-test.run','^TestAuditLoad$','-test.v'], text=True,
                    capture_output=True, timeout=180, env=dict(os.environ,AUDIT_N=str(n),AUDIT_URL=url,
-                   AUDIT_IMAGES=str(work/'images'),AUDIT_BASE=str(n*10000),AUDIT_MODE='normal'))
+                   AUDIT_IMAGES=str(work/'images'),AUDIT_BASE=str(n*10000),AUDIT_MODE='pilot' if pilot else 'normal'))
             (work/f'bot-{size}-{n}.log').write_text(result.stdout+result.stderr)
             after = counts()
             delta = {k:v-before.get(k,0) for k,v in after.items()}
             print('FLOW',size,n,result.returncode,
                   [line for line in result.stdout.splitlines() if line.startswith('AUDIT ')],delta,flush=True)
             if result.returncode or any(delta.get(k,0)!=n for k in ('start','search','listing_open','contact_manager','requests')):
+                if pilot:
+                    raise RuntimeError(f'incomplete pilot flow for {n} users')
                 break
+            if pilot:
+                with sqlite3.connect(ana) as db:
+                    rows = db.execute("""
+                        SELECT count(*) FROM request_notifications n
+                        JOIN rental_requests r ON r.id = n.request_id
+                        JOIN clients c ON c.id = r.client_id
+                        WHERE c.telegram_user_id > ? AND c.telegram_user_id <= ? AND n.status = 'delivered'
+                    """, (n * 10000, n * 10000 + n)).fetchone()[0]
+                    assert rows == n, (n, rows)
+                    assert db.execute("""
+                        SELECT count(*) FROM events e JOIN clients c ON c.id = e.client_id
+                        WHERE c.telegram_user_id > ? AND c.telegram_user_id <= ? AND e.event_type='search'
+                        AND e.result_count > 0
+                    """, (n * 10000, n * 10000 + n)).fetchone()[0] == n
+        if pilot:
+            continue
         if size == 120:
             for mode in ('empty','lost','429','queue'):
                 n = 1 if mode != 'queue' else 2
@@ -114,9 +133,10 @@ for size in (120, 20000):
             require(p+'clients/start',200,s)
             require(p+'clients/start',200,{'telegram_user_id':uid})
             dates={'telegram_user_id':uid,'submission_key':'1'*32,'filters':{},
-                   'unit_id':1,'check_in':'2020-02-29','check_out':'2020-03-01'}
+                   'unit_id':1,'manager_ids':[42],'check_in':'2032-02-29','check_out':'2032-03-01'}
             first=require(p+'requests',200,dates)
-            assert first == require(p+'requests',200,dict(dates,check_out='2020-03-02'))
+            assert first == require(p+'requests',200,dates)
+            require(p+'requests',409,dict(dates,check_out='2032-03-02'))
             for j,pair in enumerate([('31.02.2032','2032-03-01'),('2031-02-29','2031-03-01'),
                     ('2032-02-29','2032-02-29'),('2032-02-29','2032-02-28')],2):
                 require(p+'requests',400,dict(dates,submission_key=f'{j:032x}',check_in=pair[0],check_out=pair[1]))
@@ -142,7 +162,7 @@ for size in (120, 20000):
                     call(p+'listings?page=11&page_size=5')[0], call(p+'listings/1')[0],
                     call(p+'clients/start',{'telegram_user_id':uid})[0],
                     call(p+'events',{'telegram_user_id':uid,'event_type':'search','filters':{}})[0]]
-                req={'telegram_user_id':uid,'submission_key':f'{n*1000+i:032x}','filters':{},'unit_id':1,'rental_term':'3 месяца'}
+                req={'telegram_user_id':uid,'submission_key':f'{n*1000+i:032x}','filters':{},'unit_id':1,'manager_ids':[42],'rental_term':'3 месяца'}
                 responses.extend(call(p+'requests',req)[0] for _ in range(2))
                 return (time.perf_counter()-ts)*1000,responses
             ts=time.perf_counter()

@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix='fazwaz-retry-') as scratch:
         uid=87654321
         call('/api/v1/clients/start',{'telegram_user_id':uid})
         key='9'*32
-        payload={'telegram_user_id':uid,'submission_key':key,'filters':{},'unit_id':1,'rental_term':'Test'}
+        payload={'telegram_user_id':uid,'submission_key':key,'filters':{},'unit_id':1,'manager_ids':[42],'rental_term':'Test'}
         start=threading.Event()
         def create(_):
             assert start.wait(12)

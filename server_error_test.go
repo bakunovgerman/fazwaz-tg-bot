@@ -30,9 +30,6 @@ func TestBackendFailureScreens(t *testing.T) {
 			s.unit = 1
 			b.details(context.Background(), 1, s)
 		}},
-		{"request", "send_request", func(b bot, s *session) {
-			b.saveRequest(context.Background(), 1, s, user{ID: 1})
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type screenPayload struct {

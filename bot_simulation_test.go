@@ -10,9 +10,10 @@ import (
 )
 
 type simulatedTelegramCall struct {
-	Method string
-	Text   string
-	Markup struct {
+	Method    string
+	Text      string
+	ParseMode string `json:"parse_mode"`
+	Markup    struct {
 		Rows [][]button `json:"inline_keyboard"`
 	} `json:"reply_markup"`
 }
@@ -85,6 +86,7 @@ func (sim *botSimulation) buttonData(t *testing.T, label string) string {
 func TestSimulatedBotSearchAndRequest(t *testing.T) {
 	sim := &botSimulation{}
 	b := sim.bot()
+	b.submissions = testSubmissions(t)
 	s := &session{}
 	ctx := context.Background()
 	client := user{ID: 7, Username: "tester", FirstName: "Test"}
@@ -130,22 +132,41 @@ func TestSimulatedBotSearchAndRequest(t *testing.T) {
 		t.Fatalf("detail: %+v", s)
 	}
 	click("📝 Создать заявку", "request")
+	click("Назад", "detail")
+	b.results(ctx, 7, s, false)
+	click("⬅️ Предыдущая страница", "results")
+	click("↕️ Сортировка", "sort")
+	click("Сначала дешевле", "results")
+	click("Следующая страница ➡️", "results")
+	click("📋 Подробнее", "detail")
+	click("📝 Создать заявку", "request")
 	click("Желаемый срок аренды", "term")
 	send("3 месяца")
-	if s.stage != "request_sent" {
-		t.Fatalf("request: %+v", s)
+	if s.stage != "submitted" || len(sim.requests) != 0 {
+		t.Fatalf("request should be queued automatically: %+v", s)
+	}
+	callsBeforeDelivery := len(sim.calls)
+	deliverQueuedRequest(t, b)
+	if calls := sim.calls[callsBeforeDelivery:]; len(calls) != 1 ||
+		calls[0].Method != "sendMessage" || calls[0].ParseMode != "HTML" ||
+		calls[0].Text != "<b>✅ Заявка успешно создана</b>\n\nМенеджер скоро свяжется с вами." {
+		t.Fatalf("unexpected customer confirmation: %+v", calls)
 	}
 	if len(sim.requests) != 1 || sim.requests[0].UnitID == nil || *sim.requests[0].UnitID != 6 || sim.requests[0].Term != "3 месяца" || sim.requests[0].Username != "tester" {
 		t.Fatalf("saved requests: %+v", sim.requests)
 	}
-	click("К результатам", "results")
-	click("⬅️ Предыдущая страница", "results")
-	click("↕️ Сортировка", "sort")
-	click("Сначала дешевле", "results")
-	send("/menu")
-	if s.stage != "menu" {
-		t.Fatalf("menu: %+v", s)
+	for _, command := range []string{"/menu", "/start", "/menu@test"} {
+		send(command)
+		if s.stage != "menu" || sim.calls[len(sim.calls)-1].Method != "sendMessage" {
+			t.Fatalf("%s did not send a fresh menu: %+v", command, s)
+		}
 	}
+	*s = session{}
+	send("/menu")
+	if s.stage != "menu" || sim.calls[len(sim.calls)-1].Method != "sendMessage" {
+		t.Fatalf("/menu after session reset: %+v", s)
+	}
+
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
 	var found bool

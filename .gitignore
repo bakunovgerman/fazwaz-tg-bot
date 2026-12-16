@@ -1,3 +1,5 @@
 /bot.json
 /bin/
 /fazwaz-tg-bot
+/bot-state.db
+/bot-state.db-*

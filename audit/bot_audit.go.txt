@@ -77,7 +77,15 @@ func TestAuditLoad(t *testing.T) {
 	defer cancel()
 	feed := make(chan update, 256)
 	var next, ids atomic.Int64
-	var mu sync.Mutex
+	var mu, enqueueMu sync.Mutex
+	confirmations := make(map[int64]chan struct{}, n)
+	for i := 1; i <= n; i++ {
+		confirmations[base+int64(i)] = make(chan struct{}, 1)
+	}
+	slowStarted, slowFinished := make(chan struct{}), make(chan struct{})
+	var slowWasIsolated, clientRateLimit atomic.Bool
+	var completedNotifications atomic.Int64
+	var managerRetryAt atomic.Int64
 	buttons := map[int64]map[string]string{}
 	var metrics []auditMetric
 	var actionTimes, flowTimes []float64
@@ -160,14 +168,50 @@ func TestAuditLoad(t *testing.T) {
 		} else if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
 			return nil, err
 		}
-		if method == "answerCallbackQuery" && data.Text != "" {
+		if method == "answerCallbackQuery" && strings.Contains(data.Text, "устарела") {
 			expired.Add(1)
 		}
+		if mode == "pilot" && method == "sendMessage" && !manager && strings.Contains(data.Text, "🏝️") {
+			switch data.ChatID {
+			case base + 1:
+				close(slowStarted)
+				if err := delay(r.Context(), 1500*time.Millisecond); err != nil {
+					return nil, err
+				}
+				close(slowFinished)
+			default:
+				select {
+				case <-slowStarted:
+					select {
+					case <-slowFinished:
+					default:
+						slowWasIsolated.Store(true)
+					}
+				default:
+				}
+			}
+		}
+		if mode == "pilot" && method == "sendMediaGroup" && data.ChatID == base+2 && clientRateLimit.CompareAndSwap(false, true) {
+			record("tg:"+method, 429, start)
+			return conversationResponse(429, `{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`), nil
+		}
+		if !manager && method == "sendMessage" && strings.Contains(data.Text, "сохранена.") {
+			if confirmation := confirmations[data.ChatID]; confirmation != nil {
+				select {
+				case confirmation <- struct{}{}:
+				default:
+				}
+			}
+		}
 		if manager && method == "sendMessage" {
-			sentManager.Add(1)
-			if mode == "429" {
+			attempt := sentManager.Add(1)
+			if (mode == "429" || mode == "pilot") && attempt == 1 {
 				record("tg:"+method, 429, start)
-				return conversationResponse(429, `{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`), nil
+				managerRetryAt.Store(time.Now().Add(2 * time.Second).UnixNano())
+				return conversationResponse(429, `{"ok":false,"error_code":429,"parameters":{"retry_after":2}}`), nil
+			}
+			if deadline := managerRetryAt.Load(); deadline != 0 && start.UnixNano() < deadline {
+				t.Error("manager retry occurred before retry_after")
 			}
 		}
 		if len(data.Markup.Rows) > 0 {
@@ -200,11 +244,14 @@ func TestAuditLoad(t *testing.T) {
 			}
 		}
 		resp, err := real.RoundTrip(r)
+		if err == nil && resp.StatusCode == 200 && r.Method == "POST" && strings.HasPrefix(r.URL.Path, notificationsPath) {
+			completedNotifications.Add(1)
+		}
 		code := 0
 		if err == nil {
 			code = resp.StatusCode
 		}
-		if mode == "lost" && r.URL.Path == "/api/v1/requests" && code == 200 && lost.CompareAndSwap(false, true) {
+		if (mode == "lost" || mode == "pilot") && r.URL.Path == "/api/v1/requests" && code == 200 && lost.CompareAndSwap(false, true) {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			record("backend:"+r.URL.Path, 0, begin)
@@ -215,7 +262,7 @@ func TestAuditLoad(t *testing.T) {
 	})}
 	done := make(chan error, 1)
 	cfg := config{ClientToken: "123:test", ManagerToken: "456:test", Managers: []int64{42},
-		BackendURL: os.Getenv("AUDIT_URL"), ImagesRoot: os.Getenv("AUDIT_IMAGES")}
+		BackendURL: os.Getenv("AUDIT_URL"), ImagesRoot: os.Getenv("AUDIT_IMAGES"), StateDB: filepath.Join(t.TempDir(), "bot-state.db")}
 	go func() { done <- runWithClients(ctx, cfg, tg, backend) }()
 	sampled := make(chan struct{})
 	go func() {
@@ -229,6 +276,8 @@ func TestAuditLoad(t *testing.T) {
 		}
 	}()
 	submit := func(uid int64, value string, click bool) chan string {
+		enqueueMu.Lock()
+		defer enqueueMu.Unlock()
 		u := user{ID: uid, Username: "synthetic", FirstName: "Synthetic"}
 		m := message{From: u, Text: value}
 		m.Chat.ID, m.Chat.Type = uid, "private"
@@ -289,6 +338,13 @@ func TestAuditLoad(t *testing.T) {
 						}
 						action = data
 					}
+					if mode == "pilot" && i != 1 && !click && strings.HasPrefix(action, "/start") {
+						select {
+						case <-slowStarted:
+						case <-ctx.Done():
+							return false
+						}
+					}
 					wait(ctx, time.Duration(400+(i*31+int(next.Load())*19)%300)*time.Millisecond)
 					ts := time.Now()
 					got := stage(submit(uid, action, click))
@@ -309,22 +365,25 @@ func TestAuditLoad(t *testing.T) {
 					{"40000", "price_max", false}, {"80000", "bedrooms", false}, {"Пропустить", "sort", true},
 					{"Сначала дешевле", "results", true}, {"Следующая страница ➡️", "results", true},
 					{"📋 Подробнее", "detail", true}, {"📝 Создать заявку", "request", true},
-					{"Желаемый срок аренды", "term", true}, {"3 месяца", "request_sent", false},
+					{"Желаемый срок аренды", "term", true}, {"3 месяца", "confirm_request", false}, {confirmLabel, "confirm_request", true},
 				}
 				if mode == "empty" {
 					actions[5].v = "900000"
 					actions[6].v = "950000"
 					actions = actions[:9]
 				}
-				if mode == "lost" {
-					actions[13].w = "confirm_request"
-					actions = append(actions, struct {
-						v, w string
-						c    bool
-					}{"🔄 Повторить отправку", "request_sent", true})
-				}
 				for _, a := range actions {
 					if !step(a.v, a.w, a.c) {
+						return
+					}
+				}
+				if mode != "empty" {
+					select {
+					case <-confirmations[uid]:
+					case <-ctx.Done():
+						mu.Lock()
+						failures = append(failures, fmt.Sprintf("uid=%d missing backend confirmation", uid))
+						mu.Unlock()
 						return
 					}
 				}
@@ -334,6 +393,17 @@ func TestAuditLoad(t *testing.T) {
 			})
 		}
 		users.Wait()
+		if mode != "empty" {
+			want := int64(n)
+			if mode == "429" || mode == "pilot" {
+				want++
+			}
+			for completedNotifications.Load() < want && wait(ctx, 20*time.Millisecond) {
+			}
+			if completedNotifications.Load() < want {
+				t.Errorf("completed notification outcomes %d, want %d", completedNotifications.Load(), want)
+			}
+		}
 	}
 	duration := time.Since(start).Seconds()
 	stop := time.Now()
@@ -362,7 +432,7 @@ func TestAuditLoad(t *testing.T) {
 	stats := map[string]any{"mode": mode, "n": n, "wall_s": duration, "actions": len(actionTimes), "action_ms": auditQuant(actionTimes),
 		"scenario_ms": auditQuant(flowTimes), "backend_ms": auditQuant(backendMS), "tg_ms": auditQuant(tgMS), "queue_ms": auditQuant(auditLogs.queue),
 		"queue_max_ms": auditMax(auditLogs.queue), "peak_goroutines": peakG.Load(), "peak_heap_bytes": peakHeap.Load(), "shutdown_ms": time.Since(stop).Milliseconds(),
-		"statuses": codes, "routes": routes, "polls": polls.Load(), "manager_attempts": sentManager.Load(), "stale_callbacks": expired.Load(), "failures": failures}
+		"statuses": codes, "routes": routes, "polls": polls.Load(), "manager_attempts": sentManager.Load(), "stale_callbacks": expired.Load(), "slow_chat_isolated": slowWasIsolated.Load(), "photo_429_injected": clientRateLimit.Load(), "failures": failures}
 	var result bytes.Buffer
 	json.NewEncoder(&result).Encode(stats)
 	fmt.Printf("AUDIT %s", result.String())
@@ -372,8 +442,11 @@ func TestAuditLoad(t *testing.T) {
 	if mode == "lost" && (!lost.Load() || sentManager.Load() != 1) {
 		t.Fatal("lost reply path not exercised")
 	}
-	if mode == "429" && sentManager.Load() != 1 {
-		t.Fatal("manager rejection not exercised")
+	if mode == "429" && sentManager.Load() != 2 {
+		t.Fatal("manager rejection followed by successful retry not exercised")
+	}
+	if mode == "pilot" && (!slowWasIsolated.Load() || !clientRateLimit.Load() || !lost.Load() || sentManager.Load() != int64(n+1)) {
+		t.Fatal("pilot must exercise a slow chat, photo and manager 429s, and a lost request response")
 	}
 }
 func auditMax(v []float64) float64 {

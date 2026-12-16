@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -110,7 +111,10 @@ type requestReceipt struct {
 	Address string `json:"address"`
 }
 
-type backendError struct{ status int }
+type backendError struct {
+	status int
+	code   string
+}
 
 func (e backendError) Error() string { return fmt.Sprintf("backend HTTP %d", e.status) }
 
@@ -157,21 +161,56 @@ func (a apiClient) doCall(ctx context.Context, path string, body, out any, metho
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return backendError{res.StatusCode}
+		var failure struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 2048)).Decode(&failure)
+		return backendError{status: res.StatusCode, code: failure.Error.Code}
 	}
 	if out == nil {
 		return nil
 	}
-	if err := json.NewDecoder(res.Body).Decode(out); err != nil {
+	decoder := json.NewDecoder(res.Body)
+	var extra json.RawMessage
+	if decoder.Decode(out) != nil || decoder.Decode(&extra) != io.EOF {
 		return errors.New("backend: invalid JSON response")
 	}
 	return nil
 }
 
-func (a apiClient) start(ctx context.Context, u user, source string) error {
+type analyticsUpdateKey struct{}
+
+func (a apiClient) start(ctx context.Context, u user, source string, updateID int64) error {
 	input := map[string]any{"telegram_user_id": u.ID, "username": u.Username, "first_name": u.FirstName, "last_name": u.LastName}
 	if source != "" {
 		input["source"] = source
 	}
-	return a.call(ctx, "/api/v1/clients/start", input, nil)
+	if updateID > 0 {
+		input["update_id"] = updateID
+	}
+	return a.analytics(ctx, "/api/v1/clients/start", input)
+}
+
+func (a apiClient) analytics(ctx context.Context, path string, input map[string]any) error {
+	// Without an update ID the caller cannot safely retry after an ambiguous response.
+	tries := 1
+	if input["update_id"] != nil {
+		tries = 3
+	}
+	var err error
+	for i := 0; i < tries; i++ {
+		attempt, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		err = a.call(attempt, path, input, nil)
+		cancel()
+		var status backendError
+		if err == nil || (errors.As(err, &status) && status.status < 500 && status.status != 429) {
+			return err
+		}
+		if i+1 < tries && !wait(ctx, time.Duration(i+1)*100*time.Millisecond) {
+			break
+		}
+	}
+	return err
 }
