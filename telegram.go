@@ -221,7 +221,7 @@ func (t telegram) sendHTML(ctx context.Context, id int64, text string) error {
 	return err
 }
 
-func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, caption string, markup any) error {
+func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, caption string, markup any, tracked ...*[]int) error {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	if err := w.WriteField("chat_id", strconv.FormatInt(id, 10)); err != nil {
@@ -279,11 +279,30 @@ func (t telegram) sendPhotos(ctx context.Context, id int64, photos [][]byte, cap
 	if err := w.Close(); err != nil {
 		return err
 	}
-	err := t.request(ctx, method, w.FormDataContentType(), body.Bytes(), nil)
+	var single message
+	var group []message
+	var out any
+	if len(tracked) > 0 {
+		out = &single
+		if len(photos) > 1 {
+			out = &group
+		}
+	}
+	err := t.request(ctx, method, w.FormDataContentType(), body.Bytes(), out)
 	var apiErr telegramError
 	if errors.As(err, &apiErr) && apiErr.code == 429 && apiErr.retryAfter > 0 &&
 		wait(ctx, time.Duration(apiErr.retryAfter)*time.Second) {
-		return t.request(ctx, method, w.FormDataContentType(), body.Bytes(), nil)
+		err = t.request(ctx, method, w.FormDataContentType(), body.Bytes(), out)
+	}
+	if err == nil && len(tracked) > 0 {
+		if single.ID > 0 {
+			*tracked[0] = append(*tracked[0], single.ID)
+		}
+		for _, sent := range group {
+			if sent.ID > 0 {
+				*tracked[0] = append(*tracked[0], sent.ID)
+			}
+		}
 	}
 	return err
 }

@@ -159,12 +159,12 @@ func (b bot) deliverSubmission(ctx context.Context, item pendingSubmission) {
 	}
 	if err != nil {
 		logFor(ctx).Warn("rental_request.rejected", "error", err, "code", status.code)
-		notice = "Заявка не принята. Откройте /menu и заполните новую форму."
+		notice = "Заявка не принята. Откройте /menu и отправьте новую заявку."
 		switch status.code {
 		case "past_check_in":
 			notice = "Дата заезда уже прошла по времени Пхукета. Откройте /menu и укажите новые даты."
 		case "submission_conflict":
-			notice = "Этот ключ уже использован для заявки с другими данными. Откройте /menu и заполните новую форму."
+			notice = "Этот ключ уже использован для заявки с другими данными. Откройте /menu и отправьте новую заявку."
 		}
 	}
 	if _, err := b.submissions.db.ExecContext(ctx, `UPDATE submissions
@@ -176,9 +176,9 @@ func (b bot) deliverSubmission(ctx context.Context, item pendingSubmission) {
 	sendCtx, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
 	if saved {
-		const confirmation = "<b>✅ Заявка успешно создана</b>\n\nМенеджер скоро свяжется с вами."
-		if err := b.client.sendHTML(sendCtx, req.TelegramID, confirmation); err != nil {
-			logFor(ctx).Warn("rental_request.confirmation_failed", "error", err)
+		const confirmation = "✅ Заявка отправлена! Менеджер напишет Вам в Telegram в ближайшее время."
+		if !b.send(sendCtx, b.client, req.TelegramID, confirmation, nil) {
+			logFor(ctx).Warn("rental_request.confirmation_failed")
 		}
 		return
 	}

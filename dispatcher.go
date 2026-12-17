@@ -30,10 +30,9 @@ func (d *updateDispatcher) accept(ctx context.Context, u update) error {
 		return nil
 	}
 	item := queuedUpdate{ctx: ctx, update: u, queuedAt: time.Now()}
-	if m := u.Message; m != nil {
-		if value := strings.TrimSpace(m.Text); value != "" && !strings.HasPrefix(value, "/") {
-			item.commit = make(chan error, 1)
-		}
+	// A request button can write to the durable queue.
+	if c := u.Callback; c != nil && strings.HasSuffix(c.Data, ":contact") {
+		item.commit = make(chan error, 1)
 	}
 
 	d.mu.Lock()
@@ -89,19 +88,9 @@ func (d *updateDispatcher) runUser(id int64, queue chan queuedUpdate) {
 			start := time.Now()
 			ctx, cancel := context.WithTimeout(item.ctx, 60*time.Second)
 			logFor(ctx).Info("update.processing", "stage", stage, "queue_ms", elapsedMS(item.queuedAt))
-			// Only the final request fields can write a submission. The poller
-			// can advance immediately for other inputs.
-			commit := item.commit
-			if commit != nil && stage != "check_out" && stage != "term" {
-				commit <- nil
-				commit = nil
-			}
 			err := d.app.handle(ctx, id, &s, item.update)
-			if commit != nil {
-				commit <- err
-			}
-			if stage != "submitted" && s.stage == "submitted" {
-				d.app.closePrompt(ctx, id, &s)
+			if item.commit != nil {
+				item.commit <- err
 			}
 			cancel()
 			logFor(ctx).Info("update.processed", "stage_before", stage, "stage_after", s.stage, "duration_ms", elapsedMS(start))

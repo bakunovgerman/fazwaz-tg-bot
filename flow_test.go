@@ -5,61 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
-
-func TestSearchFilterChoices(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		bedrooms string
-		stage    string
-		value    string
-		prompt   string
-	}{
-		{"one", `[{"value":3,"label":"3 спальни"}]`, "sort", "3", "Как отсортировать объявления?"},
-		{"studio", `[{"value":0,"label":"Студия"}]`, "sort", "0", "Как отсортировать объявления?"},
-		{"multiple", `[{"value":0,"label":"Студия"},{"value":3,"label":"3 спальни"}]`, "bedrooms", "", "Сколько спален нужно?"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var prompts, queries []string
-			telegramHTTP := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-				var body struct{ Text string }
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					return nil, err
-				}
-				if !strings.Contains(body.Text, "Загружаем параметры поиска") {
-					prompts = append(prompts, body.Text)
-				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":10}}`))}, nil
-			})}
-			backendHTTP := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-				queries = append(queries, r.URL.RawQuery)
-				body := `{"property_types":[{"value":"villa","label":"Вилла"}],` +
-					`"districts":[{"value":1,"label":"Район"}],` +
-					`"subdistricts":[{"value":2,"label":"Подрайон","district_id":1}],"bedrooms":` + tc.bedrooms + `}`
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
-			})}
-			b := bot{client: telegram{token: "test", http: telegramHTTP}, api: apiClient{base: "http://backend", http: backendHTTP}}
-			ctx := context.Background()
-			s := &session{}
-			b.promptFilter(ctx, 1, s, "type")
-			if s.stage != "price_min" || len(prompts) != 1 || !strings.Contains(prompts[0], "Минимальный бюджет") {
-				t.Fatalf("expected budget as the first prompt, got stage %s and prompts %v", s.stage, prompts)
-			}
-			b.chooseFilter(ctx, 1, s, "")
-			if want := []string{"", "property_type=villa", "district_id=1&property_type=villa", "district_id=1&property_type=villa&subdistrict_id=2"}; !slices.Equal(queries, want) {
-				t.Fatalf("filter queries = %v, want %v", queries, want)
-			}
-			if s.stage != tc.stage || len(prompts) != 2 || prompts[1] != tc.prompt || s.filters.query().Get("bedrooms") != tc.value {
-				t.Fatalf("unexpected stage %s, prompts %v or filters %v", s.stage, prompts, s.filters.query())
-			}
-		})
-	}
-}
 
 func TestSearchProgressAndOrderedListings(t *testing.T) {
 	var calls []string

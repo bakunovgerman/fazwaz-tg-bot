@@ -20,13 +20,15 @@ type apiClient struct {
 }
 
 type searchFilters struct {
-	PropertyType  string `json:"property_type,omitempty"`
-	DistrictID    *int64 `json:"district_id,omitempty"`
-	SubdistrictID *int64 `json:"subdistrict_id,omitempty"`
-	PriceMin      *int64 `json:"price_min,omitempty"`
-	PriceMax      *int64 `json:"price_max,omitempty"`
-	Bedrooms      *int64 `json:"bedrooms,omitempty"`
-	Sort          string `json:"sort,omitempty"`
+	PropertyType  string   `json:"property_type,omitempty"`
+	DistrictID    *int64   `json:"district_id,omitempty"`
+	SubdistrictID *int64   `json:"subdistrict_id,omitempty"`
+	PriceMin      *int64   `json:"price_min,omitempty"`
+	PriceMax      *int64   `json:"price_max,omitempty"`
+	Bedrooms      *int64   `json:"bedrooms,omitempty"`
+	BedroomCounts []int64  `json:"bedroom_counts,omitempty"`
+	PropertyTypes []string `json:"property_types,omitempty"`
+	Sort          string   `json:"sort,omitempty"`
 }
 
 func (f searchFilters) query() url.Values {
@@ -41,6 +43,12 @@ func (f searchFilters) query() url.Values {
 		if value != nil {
 			q.Set(key, strconv.FormatInt(*value, 10))
 		}
+	}
+	for _, v := range f.BedroomCounts {
+		q.Add("bedrooms", number(v))
+	}
+	for _, v := range f.PropertyTypes {
+		q.Add("property_type", v)
 	}
 	return q
 }

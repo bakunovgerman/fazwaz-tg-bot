@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 func conversationResponse(status int, body string) *http.Response {
@@ -63,7 +63,7 @@ func TestBudgetValidation(t *testing.T) {
 		t.Fatalf("invalid minimum accepted: %+v", s)
 	}
 	b.budget(ctx, 1, s, "75 000")
-	if s.stage != "price_max" || s.filters.PriceMin == nil || *s.filters.PriceMin != 75000 {
+	if s.stage != "price_max" || s.priceMin == nil || *s.priceMin != 75000 {
 		t.Fatalf("minimum not saved: %+v", s)
 	}
 	b.budget(ctx, 1, s, "74000")
@@ -72,47 +72,53 @@ func TestBudgetValidation(t *testing.T) {
 	}
 }
 
-func TestRequestDatesSubmitWithoutUsername(t *testing.T) {
-	var saved rentalRequest
-	var saves int
-	client := &http.Client{Transport: diagnosticTransport(func(*http.Request) (*http.Response, error) {
-		return conversationResponse(200, `{"ok":true,"result":{"message_id":10}}`), nil
-	})}
-	backend := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/api/v1/requests" {
-			t.Errorf("unexpected path %s", r.URL.Path)
+func TestBudgetScreensFollowUserMessages(t *testing.T) {
+	type call struct {
+		method string
+		id     int
+		text   string
+	}
+	var calls []call
+	nextID := 10
+	client := &http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+		var body struct {
+			ID   int    `json:"message_id"`
+			Text string `json:"text"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&saved); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return nil, err
 		}
-		saves++
-		return conversationResponse(200, `{"id":1}`), nil
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		calls = append(calls, call{method, body.ID, body.Text})
+		if method == "sendMessage" {
+			nextID++
+			return conversationResponse(200, fmt.Sprintf(`{"ok":true,"result":{"message_id":%d}}`, nextID)), nil
+		}
+		return conversationResponse(200, `{"ok":true,"result":true}`), nil
+	})}
+	backend := &http.Client{Transport: diagnosticTransport(func(*http.Request) (*http.Response, error) {
+		return conversationResponse(200, `{"bedrooms":[{"value":2,"label":"2 спальни"}]}`), nil
 	})}
 	b := bot{client: telegram{token: "test", http: client}, api: apiClient{base: "http://backend", http: backend}}
-	b.submissions = testSubmissions(t)
-	s := &session{stage: "check_in", request: rentalRequest{Key: "stable", TelegramID: 7}}
-	ctx := context.Background()
-	input := func(m message) { m.From.ID = 7; b.requestInput(ctx, 7, s, &m) }
-	input(message{Text: "31.02.2030"})
-	if s.stage != "check_in" {
-		t.Fatalf("invalid date accepted: %+v", s)
-	}
-	checkIn := time.Now().UTC().AddDate(1, 0, 0)
-	input(message{Text: checkIn.Format(time.DateOnly)})
-	if s.stage != "check_out" {
-		t.Fatalf("expected checkout: %+v", s)
-	}
-	input(message{Text: checkIn.Format(time.DateOnly)})
-	if s.stage != "check_out" || s.request.CheckOut != "" {
-		t.Fatalf("invalid checkout accepted: %+v", s)
-	}
-	checkOut := checkIn.AddDate(0, 0, 7).Format(time.DateOnly)
-	input(message{Text: checkOut})
-	if s.stage != "submitted" {
-		t.Fatalf("expected automatic submission: %+v", s)
-	}
-	deliverQueuedRequest(t, b)
-	if saves != 1 || saved.Key != "stable" || saved.CheckIn != checkIn.Format(time.DateOnly) || saved.CheckOut != checkOut || saved.TelegramID != 7 {
-		t.Fatalf("unexpected result: session %+v, saved %+v, saves %d", s, saved, saves)
+	s := &session{stage: "price_min", promptID: nextID}
+	for _, step := range []struct {
+		input  string
+		prompt string
+	}{
+		{"30000", "Максимальный бюджет"},
+		{"5000", "Максимальный бюджет должен быть не ниже минимального"},
+		{"50000", "Сколько спален нужно?"},
+	} {
+		calls = nil
+		oldID := s.promptID
+		nextID++
+		userMessageID := nextID
+		if err := b.handle(t.Context(), 7, s, update{Message: &message{ID: userMessageID, Text: step.input}}); err != nil {
+			t.Fatal(err)
+		}
+		if s.promptID <= userMessageID || len(calls) != 2 || calls[0].method != "sendMessage" ||
+			!strings.Contains(calls[0].text, step.prompt) || calls[1].method != "deleteMessage" || calls[1].id != oldID {
+			t.Fatalf("input %q: prompt ID %d after user ID %d, calls %+v", step.input, s.promptID, userMessageID, calls)
+		}
 	}
 }

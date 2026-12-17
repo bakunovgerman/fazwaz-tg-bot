@@ -90,11 +90,9 @@ func TestSubmissionResumesAfterRestart(t *testing.T) {
 		t.Fatalf("missing %q in %+v", label, screen)
 	}
 	send(39, "/start")
-	click("💬 Заказать подбор")
-	click("Желаемый срок аренды")
-	send(41, "3 месяца")
+	click("💬 Оставить заявку")
 	pending, err := b.submissions.due(ctx, time.Now())
-	if err != nil || len(pending) != 1 || pending[0].request.Term != "3 месяца" {
+	if err != nil || len(pending) != 1 || pending[0].request.Term != "" {
 		t.Fatalf("final update accepted before saving request: %+v, %v", pending, err)
 	}
 	requestKey := pending[0].request.Key
@@ -126,8 +124,8 @@ func TestSubmissionResumesAfterRestart(t *testing.T) {
 	if len(requests) != 2 || requests[0].Key != requestKey || !reflect.DeepEqual(requests[0], requests[1]) {
 		t.Fatalf("requests: %+v", requests)
 	}
-	if len(screens) != 2 {
-		t.Fatalf("expected the rental-term prompt and one confirmation, got %d remaining screens", len(screens))
+	if len(screens) != 1 {
+		t.Fatalf("expected one confirmation, got %d remaining screens", len(screens))
 	}
 	if err := b.submissions.enqueue(ctx, requests[0]); err != nil {
 		t.Fatal(err)
@@ -168,20 +166,16 @@ func TestEmptySearchAndSkippedFilters(t *testing.T) {
 		return original.Transport.RoundTrip(r)
 	})}
 	ctx := context.Background()
-	s := &session{stage: "district"}
-	b.chooseFilter(ctx, 7, s, "")
-	if s.stage != "price_min" {
-		t.Fatal(s.stage)
-	}
-	b.chooseFilter(ctx, 7, s, "")
+	s := &session{stage: "price_min"}
+	b.finishFilter(ctx, 7, s, true)
 	if s.stage != "bedrooms" {
 		t.Fatal(s.stage)
 	}
-	b.chooseFilter(ctx, 7, s, "")
-	if s.stage != "sort" {
+	b.finishFilter(ctx, 7, s, true)
+	if s.stage != "type" {
 		t.Fatal(s.stage)
 	}
-	b.handle(ctx, 7, s, update{ID: 81, Callback: &callback{Data: s.nonce + "set:price_asc"}})
+	b.handle(ctx, 7, s, update{ID: 81, Callback: &callback{Data: s.nonce + "skip"}})
 	if s.stage != "results" || s.total != 0 || attempts != 2 {
 		t.Fatalf("%+v", s)
 	}
@@ -189,6 +183,9 @@ func TestEmptySearchAndSkippedFilters(t *testing.T) {
 	defer sim.mu.Unlock()
 	for _, call := range sim.calls {
 		if strings.Contains(call.Text, "ничего не найдено") {
+			if len(call.Markup.Rows) == 0 || call.Markup.Rows[0][0].Text != "Настроить фильтры" {
+				t.Fatalf("settings missing from empty results: %+v", call)
+			}
 			return
 		}
 	}

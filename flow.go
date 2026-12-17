@@ -31,12 +31,20 @@ type session struct {
 	stage         string
 	nonce         string
 	promptID      int
+	lastMessageID int
 	filters       searchFilters
 	page          int
 	total         int
 	unit          int64
-	request       rentalRequest
-	returnTo      string
+	requestKey    string
+	requestSent   bool
+	settings      bool
+	applied       searchFilters
+	priceMin      *int64
+	filterValues  []string
+	filterLabels  map[string]map[string]string
+	resultsScreen screenRef
+	detailIDs     []int
 	source        string
 	pendingStart  bool
 	startUpdateID int64
@@ -85,7 +93,9 @@ func (b bot) screenWithNonce(ctx context.Context, id int64, s *session, nonce, t
 		rows = [][]button{}
 	}
 	markup := map[string]any{"inline_keyboard": rows}
-	if s.promptID != 0 {
+	// Editing leaves a message in place. After text input, send a new
+	// screen below the user's message and then remove the previous screen.
+	if s.promptID > s.lastMessageID {
 		if edited, err := b.client.edit(ctx, id, s.promptID, text, markup, parseMode...); err == nil {
 			if edited.ID != 0 {
 				s.promptID = edited.ID
@@ -130,17 +140,17 @@ func (b bot) clearListingProgress(ctx context.Context, id int64, s *session) {
 func menuRow() []button { return []button{{"Главное меню", "menu"}} }
 
 func (b bot) menu(ctx context.Context, id int64, s *session) {
-	*s = session{stage: "menu", promptID: s.promptID}
+	*s = session{stage: "menu", promptID: s.promptID, lastMessageID: s.lastMessageID}
 	text := strings.TrimSpace(b.welcome)
 	if text == "" {
 		text = "🏝️ Аренда жилья на Пхукете"
 	}
 	text = "<b>" + html.EscapeString(text) + "</b>\n\n" +
-		"🔎 Найдите жильё самостоятельно с помощью фильтров.\n\n" +
+		"🔎 Найдите жилье с помощью нашего бота.\n\n" +
 		"💬 Или оставьте заявку, и менеджер подберёт варианты под ваши пожелания."
 	b.screenHTML(ctx, id, s, text,
-		[]button{{"🔎 Поиск по фильтрам", "search"}},
-		[]button{{"💬 Заказать подбор", "contact"}})
+		[]button{{"🔎 Поиск", "search"}},
+		[]button{{"💬 Оставить заявку", "contact"}})
 }
 
 func (b bot) register(ctx context.Context, id int64, s *session, u user) {
@@ -161,13 +171,15 @@ func (b bot) closePrompt(ctx context.Context, id int64, s *session) {
 func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 	ctx = context.WithValue(ctx, analyticsUpdateKey{}, u.ID)
 	if m := u.Message; m != nil {
+		s.lastMessageID = max(s.lastMessageID, m.ID)
 		if b.errorPreview && strings.TrimSpace(m.Text) == "/test_error" {
 			b.serverError(ctx, id, s)
 			return nil
 		}
 		if source, start := startCommand(m.Text); start {
+			b.closeDetail(ctx, id, s)
 			b.closePrompt(ctx, id, s)
-			*s = session{pendingStart: true, startUpdateID: u.ID}
+			*s = session{pendingStart: true, startUpdateID: u.ID, lastMessageID: s.lastMessageID}
 			if sourcePattern.MatchString(source) {
 				s.source = source
 			}
@@ -175,6 +187,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 			return nil
 		}
 		if menuCommand(m.Text) {
+			b.closeDetail(ctx, id, s)
 			b.closePrompt(ctx, id, s)
 			b.menu(ctx, id, s)
 			return nil
@@ -186,8 +199,6 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 		switch s.stage {
 		case "price_min", "price_max":
 			b.budget(ctx, id, s, m.Text)
-		case "check_in", "check_out", "term":
-			return b.requestInput(ctx, id, s, m)
 		default:
 			b.send(ctx, b.client, id, "Выберите действие с помощью кнопок или введите /start.", nil)
 		}
@@ -215,13 +226,33 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 			b.register(ctx, id, s, c.From)
 		}
 	case "menu":
+		b.closeDetail(ctx, id, s)
 		b.menu(ctx, id, s)
 	case "search":
 		s.filters = searchFilters{Sort: "price_asc"}
-		s.page, s.unit = 1, 0
-		b.promptFilter(ctx, id, s, "type")
-	case "sort":
-		b.promptSort(ctx, id, s)
+		s.page = 1
+		b.promptBudget(ctx, id, s, "price_min", "")
+	case "back":
+		b.back(ctx, id, s)
+	case "settings":
+		b.openSettings(ctx, id, s)
+	case "edit:price":
+		b.promptBudget(ctx, id, s, "price_min", "")
+	case "edit:bedrooms", "edit:type", "edit:district", "edit:subdistrict":
+		b.promptFilter(ctx, id, s, strings.TrimPrefix(action, "edit:"))
+	case "apply":
+		b.closePrompt(ctx, id, s)
+		s.restoreResultsScreen()
+		s.settings, s.page = false, 1
+		b.results(ctx, id, s, true)
+	case "keep_price":
+		if s.stage == "price_min" && s.priceMin != nil {
+			b.budget(ctx, id, s, number(*s.priceMin))
+		} else if s.stage == "price_max" && s.filters.PriceMax != nil {
+			b.budget(ctx, id, s, number(*s.filters.PriceMax))
+		}
+	case "next", "skip":
+		b.finishFilter(ctx, id, s, action == "skip")
 	case "retry_search":
 		b.results(ctx, id, s, true)
 	case "retry_filter":
@@ -237,11 +268,7 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 	case "detail":
 		b.details(ctx, id, s)
 	case "contact":
-		b.beginRequest(ctx, id, s)
-	case "back_request":
-		b.returnFromRequest(ctx, id, s)
-	case "dates", "term":
-		b.requestAction(ctx, id, s, action)
+		return b.beginRequest(ctx, id, s, c.From)
 	default:
 		if value, ok := strings.CutPrefix(action, "detail:"); ok {
 			if unit, err := strconv.ParseInt(value, 10, 64); err == nil && unit > 0 && s.stage == "results" {
@@ -250,157 +277,14 @@ func (b bot) handle(ctx context.Context, id int64, s *session, u update) error {
 			}
 			return nil
 		}
-		value, ok := strings.CutPrefix(action, "set:")
-		if ok {
+		if value, ok := strings.CutPrefix(action, "set:"); ok {
 			b.chooseFilter(ctx, id, s, value)
 		}
 	}
 	return nil
 }
 
-func (b bot) promptFilter(ctx context.Context, id int64, s *session, stage string) {
-	s.stage = stage
-	stopProgress := func() {}
-	if stage == "type" {
-		stopProgress = b.progress(ctx, id, s, func(dots int) string {
-			return "🔎 <b>Загружаем параметры поиска" + strings.Repeat(".", dots) + "</b>"
-		})
-	}
-	q := s.filters.query()
-	if stage == "type" {
-		q.Del("property_type")
-	}
-	if stage == "district" {
-		q.Del("district_id")
-		q.Del("subdistrict_id")
-	}
-	if stage == "subdistrict" {
-		q.Del("subdistrict_id")
-	}
-	if stage == "bedrooms" {
-		q.Del("bedrooms")
-	}
-	var options filterOptions
-	if err := b.api.call(ctx, "/api/v1/filters?"+q.Encode(), nil, &options); err != nil {
-		stopProgress()
-		logFor(ctx).Warn("filters.load_failed", "error", err)
-		b.serverError(ctx, id, s, []button{{"🔄 Повторить", "retry_filter"}})
-		return
-	}
-	stopProgress()
-	var rows [][]button
-	var prompt string
-	switch stage {
-	case "type":
-		prompt = "Выберите тип жилья."
-		rows = optionRows(options.PropertyTypes, func(v string) string { return v })
-	case "district":
-		prompt = "Выберите район Пхукета."
-		rows = optionRows(options.Districts, number)
-	case "subdistrict":
-		prompt = "Выберите подрайон или ищите по всему району."
-		rows = optionRows(options.Subdistricts, number)
-	case "bedrooms":
-		prompt = "Сколько спален нужно?"
-		rows = optionRows(options.Bedrooms, number)
-	}
-	if len(rows) == 1 {
-		b.chooseFilter(ctx, id, s, strings.TrimPrefix(rows[0][0].Data, "set:"))
-		return
-	}
-	skip := "Пропустить"
-	if stage == "subdistrict" {
-		skip = "Весь район"
-	}
-	rows = append(rows, []button{{skip, "set:"}}, menuRow())
-	b.screen(ctx, id, s, prompt, rows...)
-}
-
-func optionRows[T string | int64](options []filterOption[T], encode func(T) string) [][]button {
-	var rows [][]button
-	for _, option := range options {
-		rows = append(rows, []button{{option.Label, "set:" + encode(option.Value)}})
-	}
-	return rows
-}
-
 func number(v int64) string { return strconv.FormatInt(v, 10) }
-
-func optionalID(value string) *int64 {
-	id, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return nil
-	}
-	return &id
-}
-
-func (b bot) chooseFilter(ctx context.Context, id int64, s *session, value string) {
-	switch s.stage {
-	case "type":
-		s.filters.PropertyType = value
-		b.promptFilter(ctx, id, s, "district")
-	case "district":
-		s.filters.DistrictID, s.filters.SubdistrictID = optionalID(value), nil
-		if s.filters.DistrictID != nil {
-			b.promptFilter(ctx, id, s, "subdistrict")
-			return
-		}
-		b.promptBudget(ctx, id, s, "price_min", "")
-	case "subdistrict":
-		s.filters.SubdistrictID = optionalID(value)
-		b.promptBudget(ctx, id, s, "price_min", "")
-	case "price_min", "price_max":
-		s.filters.PriceMin, s.filters.PriceMax = nil, nil
-		b.promptFilter(ctx, id, s, "bedrooms")
-	case "bedrooms":
-		s.filters.Bedrooms = optionalID(value)
-		b.promptSort(ctx, id, s)
-	case "sort":
-		if value == "price_asc" || value == "price_desc" {
-			s.filters.Sort = value
-		}
-		s.page = 1
-		b.results(ctx, id, s, true)
-	}
-}
-
-func (b bot) promptBudget(ctx context.Context, id int64, s *session, stage, validation string) {
-	s.stage = stage
-	prompt := "💰 Минимальный бюджет (рублей в месяц). Введите целое число без пробелов и знака ₽, например: 75000."
-	if stage == "price_max" {
-		prompt = "💰 Максимальный бюджет (рублей в месяц). Введите целое число без пробелов и знака ₽, например: 120000."
-	}
-	if validation != "" {
-		prompt = validation + "\n\n" + prompt
-	}
-	b.screen(ctx, id, s, prompt, []button{{"Пропустить бюджет", "set:"}}, menuRow())
-}
-
-func (b bot) budget(ctx context.Context, id int64, s *session, input string) {
-	input = strings.Join(strings.Fields(input), "")
-	value, err := strconv.ParseInt(input, 10, 64)
-	if err != nil || value < 0 {
-		b.promptBudget(ctx, id, s, s.stage, "Бюджет должен быть целым неотрицательным числом.")
-		return
-	}
-	if s.stage == "price_min" {
-		s.filters.PriceMin = &value
-		b.promptBudget(ctx, id, s, "price_max", "")
-		return
-	}
-	if value < *s.filters.PriceMin {
-		b.promptBudget(ctx, id, s, s.stage, "Максимальный бюджет должен быть не ниже минимального.")
-		return
-	}
-	s.filters.PriceMax = &value
-	b.promptFilter(ctx, id, s, "bedrooms")
-}
-
-func (b bot) promptSort(ctx context.Context, id int64, s *session) {
-	s.stage = "sort"
-	b.screen(ctx, id, s, "Как отсортировать объявления?",
-		[]button{{"Сначала дешевле", "set:price_asc"}, {"Сначала дороже", "set:price_desc"}}, menuRow())
-}
 
 func (b bot) event(ctx context.Context, id int64, eventType string, data map[string]any) {
 	data["telegram_user_id"], data["event_type"] = id, eventType
@@ -413,9 +297,10 @@ func (b bot) event(ctx context.Context, id int64, eventType string, data map[str
 }
 
 func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) {
+	s.stage = "results"
 	stopProgress := b.searchProgress(ctx, id, s)
 	q := s.filters.query()
-	q.Set("sort", s.filters.Sort)
+	q.Set("sort", "price_asc")
 	q.Set("page_size", strconv.Itoa(listingsPerPage))
 	var page listingPage
 	var pages int
@@ -428,7 +313,7 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 			if newSearch {
 				action = "retry_search"
 			}
-			b.serverError(ctx, id, s, []button{{"🔄 Повторить", action}})
+			b.screenHTML(ctx, id, s, serverErrorText, []button{{"🔄 Повторить", action}}, menuRow(), backRow())
 			return
 		}
 		pages = (page.Total + listingsPerPage - 1) / listingsPerPage
@@ -441,17 +326,18 @@ func (b bot) results(ctx context.Context, id int64, s *session, newSearch bool) 
 	if newSearch {
 		b.event(ctx, id, "search", map[string]any{"filters": s.filters, "result_count": page.Total})
 	}
-	controls := []button{{"⚙️ Фильтры", "search"}, {"↕️ Сортировка", "sort"}}
+	controls := []button{{"Настроить фильтры", "settings"}}
 	if len(page.Items) == 0 {
+		s.page = 1
 		stopProgress()
-		b.screen(ctx, id, s, "😕 По этим фильтрам ничего не найдено.", controls, menuRow())
+		b.screen(ctx, id, s, "😕 По этим фильтрам ничего не найдено.", controls, menuRow(), backRow())
 		return
 	}
 	var rows [][]button
 	if nav := pageButtons(s); len(nav) > 0 {
 		rows = append(rows, nav)
 	}
-	rows = append(rows, controls, menuRow())
+	rows = append(rows, controls, menuRow(), backRow())
 	detailNonce := key()[:12] + ":"
 	s.nonce = detailNonce
 	photoCtx, cancelPhotos := context.WithTimeout(ctx, 25*time.Second)

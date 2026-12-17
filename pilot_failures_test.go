@@ -102,10 +102,10 @@ func TestClosedStateStorePreventsPublishingOrAcknowledgingSubmission(t *testing.
 	b := sim.bot()
 	b.submissions = testSubmissions(t)
 	b.submissions.db.Close()
-	state := &session{stage: "term", request: rentalRequest{Key: key(), TelegramID: 7}}
+	state := &session{stage: "menu"}
 	ctx := t.Context()
-	err := b.requestInput(ctx, 7, state, &message{Text: "3 месяца", From: user{ID: 7, Username: "client"}})
-	if err == nil || state.stage != "term" || len(sim.calls) != 0 {
+	err := b.beginRequest(ctx, 7, state, user{ID: 7, Username: "client"})
+	if err == nil || state.requestSent || len(sim.calls) != 0 {
 		t.Fatalf("accepted a request without local commit: %v, %s, %+v", err, state.stage, sim.calls)
 	}
 	if _, err := openSubmissions(filepath.Join(t.TempDir(), "nonexistent", "db")); err == nil {

@@ -18,6 +18,13 @@ import (
 )
 
 func (b bot) details(ctx context.Context, id int64, s *session) {
+	opening := s.stage == "results"
+	if opening {
+		s.saveResultsScreen()
+		s.stage = "detail"
+		s.requestKey, s.requestSent = "", false
+	}
+
 	stopProgress := b.progress(ctx, id, s, func(dots int) string {
 		return "📋 <b>Загружаем объявление" + strings.Repeat(".", dots) + "</b>\n\nПодготавливаем фотографии и описание."
 	})
@@ -25,15 +32,10 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	if err := b.api.call(ctx, detailPath(s.unit), nil, &item); err != nil {
 		stopProgress()
 		logFor(ctx).Warn("listing.load_failed", "unit_id", s.unit, "error", err)
-		rows := detailPageRows(s)
-		rows = append(rows, []button{{"🔄 Повторить", "detail"}})
-		b.serverError(ctx, id, s, rows...)
+		b.screenHTML(ctx, id, s, serverErrorText, []button{{"🔄 Повторить", "detail"}}, menuRow(), backRow())
 		return
 	}
-	if s.stage != "detail" {
-		b.event(ctx, id, "listing_open", map[string]any{"unit_id": item.ID})
-	}
-	s.stage = "detail"
+	b.event(ctx, id, "listing_open", map[string]any{"unit_id": item.ID})
 	lines := []string{"📌 ПАРАМЕТРЫ"}
 	add := func(label, value string) {
 		if strings.TrimSpace(value) != "" {
@@ -96,13 +98,17 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	b.clearListingProgress(ctx, id, s)
 	title := html.EscapeString(truncateUTF16(item.Title, 3900))
 	header := fmt.Sprintf("📋 <b>Подробная информация</b>\n\n🏡 %s\n💰 %d ₽ в месяц", title, item.Price)
-	if err := b.client.sendHTML(ctx, id, header); err != nil {
-		logFor(ctx).Warn("listing.header_failed", "error", err)
-	}
+	b.sendDetail(ctx, id, s, header, "HTML")
 	uploadCtx, cancelUpload := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelUpload()
-	if !b.photos(uploadCtx, id, photos) || photosFailed {
-		b.send(ctx, b.client, id, "Часть фотографий сейчас недоступна.", nil)
+	if len(photos) > 0 {
+		if err := b.client.sendPhotos(uploadCtx, id, photos, "", nil, &s.detailIDs); err != nil {
+			logFor(ctx).Warn("photo.album_failed", "error", err)
+			photosFailed = true
+		}
+	}
+	if photosFailed {
+		b.sendDetail(ctx, id, s, "Часть фотографий сейчас недоступна.")
 	}
 	release()
 	if description != "" {
@@ -113,20 +119,34 @@ func (b bot) details(ctx context.Context, id int64, s *session) {
 	}
 	for _, chunk := range messageChunks(details, 3900) {
 		if chunk != "" {
-			b.send(ctx, b.client, id, chunk, nil)
+			b.sendDetail(ctx, id, s, chunk)
 		}
 	}
-	rows := detailPageRows(s)
-	rows = append(rows, []button{{"📝 Создать заявку", "contact"}}, []button{{"🏠 Главное меню", "menu"}})
-	b.screen(ctx, id, s, "Выберите действие с объявлением:", rows...)
+	b.screen(ctx, id, s, "Выберите действие с объявлением:",
+		[]button{{"📝 Создать заявку", "contact"}}, menuRow(), backRow())
 }
 
-func detailPageRows(s *session) [][]button {
-	var rows [][]button
-	for _, nav := range pageButtons(s) {
-		rows = append(rows, []button{nav})
+func (b bot) sendDetail(ctx context.Context, id int64, s *session, text string, parseMode ...string) {
+	sent, err := b.client.send(ctx, id, text, nil, parseMode...)
+	if err != nil {
+		logFor(ctx).Warn("listing.message_failed", "error", err)
+	} else if sent.ID != 0 {
+		s.detailIDs = append(s.detailIDs, sent.ID)
 	}
-	return rows
+}
+
+func (b bot) closeDetail(ctx context.Context, id int64, s *session) {
+	if s.stage != "detail" {
+		return
+	}
+	b.clearPrompt(ctx, id, s)
+	for _, messageID := range s.detailIDs {
+		if err := b.client.delete(ctx, id, messageID); err != nil {
+			logFor(ctx).Warn("listing.message_delete_failed", "error", err)
+		}
+	}
+	s.detailIDs = nil
+	s.restoreResultsScreen()
 }
 
 func messageChunks(text string, limit int) []string {
@@ -270,17 +290,6 @@ func (b bot) preparePhotos(ctx context.Context, paths []photo) ([][]byte, bool) 
 		ready = append(ready, data)
 	}
 	return ready, failed
-}
-
-func (b bot) photos(ctx context.Context, id int64, photos [][]byte) bool {
-	if len(photos) == 0 {
-		return true
-	}
-	if err := b.client.sendPhotos(ctx, id, photos, "", nil); err != nil {
-		logFor(ctx).Warn("photo.album_failed", "error", err)
-		return false
-	}
-	return true
 }
 
 func utf16Length(text string) int {
